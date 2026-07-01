@@ -1,0 +1,532 @@
+"""
+bot.py — Multi-user Telegram bot + per-user scraper orchestration.
+
+Each user independently:
+  /start         — register (or resume) and begin monitoring their URL
+  /stop          — pause their monitoring
+  /delete        — permanently remove all personal data from the bot
+  /status        — view their personal stats
+  /set_url [URL] — change the list.am URL they want to monitor
+
+Admin only (ADMIN_CHAT_ID):
+  /admin_stats   — global stats: total users, total listings delivered
+"""
+
+import asyncio
+import logging
+import random
+import time
+from datetime import datetime, timezone
+from typing import Optional
+
+from aiogram import Bot, Dispatcher, F
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode
+from aiogram.filters import Command
+from aiogram.types import (
+    Message,
+    CallbackQuery,
+    InlineKeyboardMarkup,
+    InlineKeyboardButton,
+)
+from aiogram.exceptions import TelegramForbiddenError
+
+import config
+import database
+from scraper import scrape_listings, scrape_item_timestamp, is_timestamp_recent
+
+logger = logging.getLogger(__name__)
+
+_start_time: float = time.time()
+
+bot = Bot(
+    token=config.TELEGRAM_BOT_TOKEN,
+    default=DefaultBotProperties(parse_mode=ParseMode.HTML),
+)
+dp = Dispatcher()
+
+
+async def safe_send_message(chat_id: int, text: str, **kwargs) -> bool:
+    """Send a message safely. If the user blocked the bot or chat is not found, deactivate them."""
+    try:
+        await bot.send_message(chat_id=chat_id, text=text, **kwargs)
+        return True
+    except TelegramForbiddenError as exc:
+        logger.warning("[Bot] User %d blocked the bot. Deactivating. Info: %s", chat_id, exc)
+        await database.deactivate_user(chat_id)
+    except Exception as exc:
+        exc_str = str(exc).lower()
+        if "forbidden" in exc_str or "blocked" in exc_str or "chat not found" in exc_str:
+            logger.warning("[Bot] User %d unreachable. Deactivating. Info: %s", chat_id, exc)
+            await database.deactivate_user(chat_id)
+        else:
+            logger.error("[Bot] Failed to send message to user %d: %s", chat_id, exc)
+    return False
+
+
+
+# ── Utility ───────────────────────────────────────────────────────────────────
+
+def _uptime_str() -> str:
+    secs   = int(time.time() - _start_time)
+    h, rem = divmod(secs, 3600)
+    m, s   = divmod(rem, 60)
+    return f"{h}h {m}m {s}s"
+
+
+# ── Seed helper — runs ONCE on first /start ──────────────────────────────────
+
+async def seed_initial_listings(chat_id: int, url: str) -> None:
+    """
+    Fetch the current page and silently mark every visible listing as
+    already-seen for this user.  No alerts are sent — this prevents the
+    107-listing flood on first registration.  After seeding, only listings
+    that appear on the NEXT cycle (i.e. posted in the last 3 minutes) will
+    trigger an alert.
+    """
+    try:
+        items = await scrape_listings(url)
+        # Use batch write to avoid SQLite commit locks and speed up seeding
+        await database.save_seen_listings_batch(chat_id, items)
+        logger.info("[Seed] Silently seeded %d listings for user %d.", len(items), chat_id)
+        
+        # Notify the user that they are calibrated and ready
+        await safe_send_message(
+            chat_id=chat_id,
+            text=(
+                "✅ <b>Համակարգը պատրաստ է։</b>\n\n"
+                "🎯 <i>Այսուհետ յուրաքանչյուր 3 րոպեն մեկ կստանաք միայն նոր և թարմացված հայտարարությունները։</i>"
+            )
+        )
+    except Exception as exc:
+        logger.error("[Seed] Failed for user %d: %s", chat_id, exc)
+
+
+# ── Per-user alert sender ─────────────────────────────────────────────────────
+
+async def send_listing_alert(chat_id: int, item) -> bool:
+    """Send a formatted listing alert to a specific user's chat."""
+    # Zero-width space inside link creates a hidden image preview in Telegram
+    image_prefix = f'<a href="{item.image_url}">&#8203;</a>' if item.image_url else ""
+    caption = (
+        f"{image_prefix}🏠 <b>New Real Estate Listing!</b>\n\n"
+        f"📌 <b>Title:</b> {item.title}\n"
+        f"💰 <b>Price:</b> {item.price}\n"
+        f"🕐 <b>Posted:</b> {item.timestamp or 'N/A'}\n"
+        f"🔗 <b>Link:</b> <a href=\"{item.link}\">{item.link}</a>"
+    )
+    return await safe_send_message(
+        chat_id=chat_id,
+        text=caption,
+        disable_web_page_preview=False,
+    )
+
+
+
+# ── Commands — open to all users ──────────────────────────────────────────────
+
+@dp.message(Command("start"))
+async def cmd_start(message: Message) -> None:
+    user = message.from_user
+    if not user:
+        return
+
+    is_new = await database.register_user(
+        chat_id=user.id,
+        username=user.username,
+        first_name=user.first_name,
+    )
+
+    db_user = await database.get_user(user.id)
+    url     = db_user.target_url if db_user else config.DEFAULT_TARGET_URL
+
+    if is_new:
+        greeting = (
+            f"👋 Ողջույն, <b>{user.first_name or 'հարգելի օգտատեր'}՛</b>: Դուք հաջողությամբ գրանցվեցիք։\n"
+            "⏳ <i>Համակարգը պատրաստում է ձեր տվյալների բազան. "
+            "դուք կստանաք միայն այսուհետ տեղադրված նոր հայտարարությունները։</i>\n\n"
+        )
+        # Silently seed so the first alert cycle is clean (no flood)
+        asyncio.create_task(seed_initial_listings(user.id, url))
+    else:
+        greeting = f"✅ Բարի վերադարձ, <b>{user.first_name or 'հարգելի օգտատեր'}՛</b>:\n\n"
+
+    await message.answer(
+        greeting
+        + f"🎯 <b>Մոնիտորինգի հասցեն՝</b> <a href=\"{url}\">{url}</a>\n"
+        "⏱ <b>Պարբերականությունը՝</b> 3 րոպեն մեկ\n\n"
+        "📋 <b>Հրամաններ՝</b>\n"
+        "  /status — Ձեր վիճակագրությունը\n"
+        "  /set_url [URL] — Փոխել մոնիտորինգի հասցեն\n"
+        "  /stop — Ժամանակավորապես դադարեցնել ծանուցումները (առանց տվյալների ջնջման)\n"
+        "  /reset — Մաքրել պատմությունը (վերագրանցել բոլորը)\n"
+        "  /delete — Ամբողջությամբ ջնջել ձեր հաշիվը բոտից\n"
+        "  /start — Վերսկսել ծանուցումները /stop-ից հետո"
+    )
+    logger.info("User %d (%s) started the bot (new=%s).", user.id, user.username, is_new)
+
+
+@dp.message(Command("stop"))
+async def cmd_stop(message: Message) -> None:
+    if not message.from_user:
+        return
+    await database.deactivate_user(message.from_user.id)
+    await message.answer(
+        "⏸ <b>Ծանուցումները ժամանակավորապես դադարեցված են։</b>\n\n"
+        "Ձեր տվյալները կամ պատմությունը <b>ՉԵՆ ջնջվել</b>։ Դուք պարզապես այլևս նոր նամակներ չեք ստանա, մինչև չուղարկեք /start հրամանը։"
+    )
+    logger.info("User %d paused monitoring.", message.from_user.id)
+
+
+@dp.message(Command("reset"))
+async def cmd_reset(message: Message) -> None:
+    """Wipe seen history and re-seed so the user gets a clean baseline."""
+    if not message.from_user:
+        return
+
+    db_user = await database.get_user(message.from_user.id)
+    if not db_user:
+        await message.answer("⚠️ You're not registered yet. Send /start to begin.")
+        return
+
+    removed = await database.clear_seen_listings(message.from_user.id)
+    await message.answer(
+        f"🔄 <b>History cleared</b> ({removed} listings wiped).\n"
+        "⏳ <i>Re-seeding the current page — alerts will only fire for truly new listings.</i>"
+    )
+    asyncio.create_task(seed_initial_listings(message.from_user.id, db_user.target_url))
+    logger.info("User %d reset their seen history (%d rows removed).", message.from_user.id, removed)
+
+
+@dp.message(Command("delete"))
+async def cmd_delete(message: Message) -> None:
+    """Ask for confirmation before permanently deleting the user's account."""
+    if not message.from_user:
+        return
+
+    db_user = await database.get_user(message.from_user.id)
+    if not db_user:
+        await message.answer("⚠️ You're not registered yet. Send /start to begin.")
+        return
+
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="✅ Այո, ջնջել", callback_data="confirm_delete"),
+            InlineKeyboardButton(text="❌ Չեղարկել", callback_data="cancel_delete"),
+        ]
+    ])
+    await message.answer(
+        "⚠️ <b>Ուշադրություն։</b>\n\n"
+        "Եթե սեղմեք <b>Այո, ջնջել</b>, ձեր տվյալները ամբողջությամբ կջնջվեն համակարգից։\n"
+        "• Ձեր գրանցած URL-ը կջնջվի\n"
+        "• Ձեր պատմությունը (տեսած հայտարարությունները) կջնջվի\n"
+        "• Բոտը կդադարի ձեզ նամակներ ուղարկել\n\n"
+        "Ցանկանո՞ւմ եք ջնջել ձեր հաշիվը։",
+        reply_markup=keyboard,
+    )
+
+
+@dp.callback_query(F.data == "confirm_delete")
+async def cb_confirm_delete(callback: CallbackQuery) -> None:
+    """Permanently delete the user's account and all their data."""
+    chat_id = callback.from_user.id
+    deleted = await database.delete_user(chat_id)
+    await callback.message.edit_reply_markup(reply_markup=None)  # Remove buttons
+    if deleted:
+        await callback.message.answer(
+            "🗑 <b>Ձեր հաշիվը և բոլոր տվյալները հաջողությամբ ջնջվեցին բոտից։</b>\n\n"
+            "Եթե ցանկանաք նորից միանալ, կարող եք ուղարկել /start հրամանը։"
+        )
+        logger.info("User %d permanently deleted their account.", chat_id)
+    else:
+        await callback.message.answer("⚠️ Օգտատերը չի գտնվել համակարգում։")
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "cancel_delete")
+async def cb_cancel_delete(callback: CallbackQuery) -> None:
+    """Cancel the delete request — do nothing."""
+    await callback.message.edit_reply_markup(reply_markup=None)  # Remove buttons
+    await callback.message.answer("✅ <b>Ջնջումը չեղարկվեց։</b> Ձեր հաշիվը մնում է ակտիվ։")
+    await callback.answer()
+
+
+@dp.message(Command("status"))
+async def cmd_status(message: Message) -> None:
+    if not message.from_user:
+        return
+
+    db_user = await database.get_user(message.from_user.id)
+    if not db_user:
+        await message.answer("⚠️ You're not registered yet. Send /start to begin.")
+        return
+
+    stats      = await database.get_user_stats(message.from_user.id)
+    latest_str = (
+        stats["latest"].strftime("%Y-%m-%d %H:%M UTC")
+        if stats.get("latest") else "Not yet"
+    )
+
+    await message.answer(
+        "📊 <b>Your Monitoring Status</b>\n\n"
+        f"⏱ <b>Bot uptime:</b> {_uptime_str()}\n"
+        f"🎯 <b>Monitoring:</b> <a href=\"{db_user.target_url}\">{db_user.target_url}</a>\n"
+        f"🗄 <b>Listings seen:</b> {stats['total']}\n"
+        f"🕐 <b>Last alert sent:</b> {latest_str}\n"
+        f"🟢 <b>Active:</b> {'Yes' if db_user.is_active else 'No — send /start to resume'}"
+    )
+
+
+@dp.message(Command("set_url"))
+async def cmd_set_url(message: Message) -> None:
+    if not message.from_user:
+        return
+
+    parts = (message.text or "").split(maxsplit=1)
+    if len(parts) < 2 or not parts[1].strip().startswith("http"):
+        await message.answer(
+            "⚠️ Usage: <code>/set_url https://www.list.am/category/60</code>\n\n"
+            "Օրինակներ՝\n"
+            "  Բնակարանների վարձակալություն՝ <code>https://www.list.am/category/60</code>\n"
+            "  Տների վաճառք՝ <code>https://www.list.am/category/63</code>"
+        )
+        return
+
+    url_input = parts[1].strip()
+
+    # Auto-correct common typos like list.amcategory to list.am/category
+    if "list.amcategory" in url_input:
+        url_input = url_input.replace("list.amcategory", "list.am/category")
+
+    # Validate that it is a valid list.am category URL
+    if "list.am/category/" not in url_input and "list.am/en/category/" not in url_input and "list.am/ru/category/" not in url_input:
+        await message.answer("⚠️ Խնդրում ենք տրամադրել ճիշտ List.am category հղում (օրինակ՝ <code>https://www.list.am/category/60</code>)։")
+        return
+
+    # Auto-register if the user somehow hasn't started yet
+    if not await database.get_user(message.from_user.id):
+        await database.register_user(
+            chat_id=message.from_user.id,
+            username=message.from_user.username,
+            first_name=message.from_user.first_name,
+        )
+
+    await database.set_user_url(message.from_user.id, url_input)
+    await message.answer(
+        "✅ <b>URL-ը հաջողությամբ թարմացվեց։</b>\n\n"
+        f"🎯 <b>Մոնիտորինգ՝</b> <a href=\"{url_input}\">{url_input}</a>\n"
+        "⏳ <i>Կատարվում է նոր բազայի ստեղծում․․․ Ձեզ կուղարկվեն միայն այս պահից հետո ավելացված նոր հայտարարությունները։</i>"
+    )
+    asyncio.create_task(seed_initial_listings(message.from_user.id, url_input))
+    logger.info("User %d set URL to: %s and triggered silent seed.", message.from_user.id, url_input)
+
+
+# ── Admin-only commands ───────────────────────────────────────────────────────
+
+@dp.message(Command("admin_stats"))
+async def cmd_admin_stats(message: Message) -> None:
+    if not message.from_user or message.from_user.id != config.ADMIN_CHAT_ID:
+        return  # silently ignore non-admins
+
+    stats = await database.get_global_stats()
+    users = await database.get_all_active_users()
+
+    user_lines = "\n".join(
+        f"  • {u.first_name or u.username or u.chat_id} "
+        f"— <a href=\"{u.target_url}\">{u.target_url[:60]}</a>"
+        for u in users[:25]
+    ) or "  (none registered yet)"
+
+    await message.answer(
+        "🔐 <b>Admin Global Stats</b>\n\n"
+        f"👥 <b>Active users:</b> {stats['total_users']}\n"
+        f"🗄 <b>Total alerts sent:</b> {stats['total_listings']}\n"
+        f"⏱ <b>Uptime:</b> {_uptime_str()}\n\n"
+        f"<b>Active users & URLs:</b>\n{user_lines}"
+    )
+
+
+# ── Multi-user scrape loop ────────────────────────────────────────────────────
+
+async def scrape_loop() -> None:
+    """
+    Infinite loop. Each cycle:
+      1. Load all active users from DB.
+      2. Group by unique target_url — scrape each URL once.
+      3. For every user watching that URL, find listings new to THEM and alert.
+      4. Sleep a randomised interval before the next cycle.
+    """
+    await asyncio.sleep(5)  # let bot fully start
+
+    while True:
+        try:
+            users = await database.get_all_active_users()
+
+            if not users:
+                logger.info("[Loop] No active users — skipping cycle.")
+            else:
+                # Group users by their target URL
+                url_to_users: dict[str, list] = {}
+                for u in users:
+                    url_to_users.setdefault(u.target_url, []).append(u)
+
+                logger.info(
+                    "[Loop] Cycle start — %d user(s), %d unique URL(s).",
+                    len(users), len(url_to_users),
+                )
+
+                for url, watching_users in url_to_users.items():
+                    try:
+                        items = await scrape_listings(url)
+                        logger.info("[Loop] %d listings scraped from %s", len(items), url)
+                    except Exception as exc:
+                        logger.error("[Loop] Scrape failed for %s: %s", url, exc)
+                        items = []
+
+                    # Deliver new listings to each watcher of this URL
+                    for user in watching_users:
+                        try:
+                            # Single batch query to filter all new listing IDs at once
+                            listing_ids = [item.listing_id for item in items]
+                            new_ids = await database.filter_new_listings(user.chat_id, listing_ids)
+                            user_new_items = [item for item in items if item.listing_id in new_ids]
+                        except Exception as exc:
+                            logger.error("[Loop] Error filtering listings for user %d: %s", user.chat_id, exc)
+                            user_new_items = []
+
+                        # Safety guard: if user has NO seen listings, their seed hasn't
+                        # completed yet (or failed). Trigger a silent seed and skip this
+                        # cycle to avoid flooding them with every listing on the page.
+                        seen_count = await database.get_user_seen_count(user.chat_id)
+                        if seen_count == 0 and len(items) > 5:
+                            logger.info(
+                                "[Loop] User %d has 0 seen listings — triggering silent seed, skipping delivery.",
+                                user.chat_id,
+                            )
+                            asyncio.create_task(seed_initial_listings(user.chat_id, url))
+                            continue
+
+                        # Separate listings: fetch timestamps and filter by recency
+                        actually_sent = 0
+                        user_blocked = False
+
+                        for item in user_new_items:
+                            try:
+                                # Fetch the exact creation/update timestamp from the detail page
+                                item.timestamp = await scrape_item_timestamp(item.listing_id)
+
+                                # Always mark as seen so we never re-check this listing
+                                await database.save_seen_listing(
+                                    chat_id=user.chat_id,
+                                    listing_id=item.listing_id,
+                                    title=item.title,
+                                    price=item.price,
+                                    link=item.link,
+                                    image_url=item.image_url,
+                                    timestamp=item.timestamp,
+                                )
+
+                                # Skip alert if the listing is older than 6 minutes
+                                if not is_timestamp_recent(item.timestamp):
+                                    logger.info(
+                                        "[Loop] Skipping old listing %s for user %d (ts=%s)",
+                                        item.listing_id, user.chat_id, item.timestamp,
+                                    )
+                                    continue
+
+                                sent = await send_listing_alert(user.chat_id, item)
+                                if not sent:
+                                    user_blocked = True
+                                    break  # User blocked us; stop delivering
+
+                                actually_sent += 1
+                                # Small jitter between messages to prevent flooding
+                                await asyncio.sleep(random.uniform(1.2, 3.0))
+
+                            except Exception as exc:
+                                logger.error(
+                                    "[Loop] Error delivering listing %s to user %d: %s",
+                                    item.listing_id, user.chat_id, exc,
+                                )
+
+                        if not user_blocked:
+                            if actually_sent == 0:
+                                # No recent listings found — inform user
+                                await safe_send_message(
+                                    chat_id=user.chat_id,
+                                    text="🔍 <b>Ստուգում․</b> Վերջին 3 րոպեում նոր կամ թարմացված հայտարարություն <b>չի գտնվել</b>։"
+                                )
+                            else:
+                                # Send summary of how many were actually sent
+                                await safe_send_message(
+                                    chat_id=user.chat_id,
+                                    text=(
+                                        "🏁 <b>Ստուգումն ավարտվեց։</b>\n\n"
+                                        f"✨ <i>Սրանք էին վերջին 3 րոպեում տեղադրված կամ թարմացված հայտարարությունները (ընդհանուր՝ <b>{actually_sent}</b> հատ)։</i>"
+                                    )
+                                )
+                                logger.info("[Loop] Sent %d recent alerts to user %d.", actually_sent, user.chat_id)
+
+
+                    # Brief pause between scraping different URLs
+                    if len(url_to_users) > 1:
+                        await asyncio.sleep(random.uniform(8.0, 20.0))
+
+            # Periodic DB cleanup
+            await database.cleanup_old_seen_listings()
+
+        except asyncio.CancelledError:
+            logger.info("[Loop] Scrape loop cancelled.")
+            break
+        except Exception as exc:
+            logger.error("[Loop] Unhandled error: %s", exc, exc_info=True)
+
+        delay = random.uniform(config.SCRAPE_DELAY_MIN, config.SCRAPE_DELAY_MAX)
+        logger.info("[Loop] Next cycle in %.0fs.", delay)
+        await asyncio.sleep(delay)
+
+
+# ── Startup / Shutdown hooks ──────────────────────────────────────────────────
+
+_scrape_task: Optional[asyncio.Task] = None
+
+
+async def on_startup() -> None:
+    global _scrape_task
+    await database.init_db()
+    logger.info("Multi-user ListBot started. Admin ID: %d", config.ADMIN_CHAT_ID)
+
+    try:
+        await bot.send_message(
+            config.ADMIN_CHAT_ID,
+            "🚀 <b>ListBot (multi-user) started!</b>\n"
+            "Any Telegram user can now /start and set their own URL."
+        )
+    except Exception as exc:
+        logger.warning("Admin startup message failed: %s", exc)
+
+    _scrape_task = asyncio.create_task(scrape_loop())
+
+
+async def on_shutdown() -> None:
+    global _scrape_task
+    if _scrape_task:
+        _scrape_task.cancel()
+    logger.info("Bot shutting down.")
+    try:
+        await bot.send_message(config.ADMIN_CHAT_ID, "🛑 <b>ListBot stopped.</b>")
+    except Exception:
+        pass
+
+
+# ── Entry point ───────────────────────────────────────────────────────────────
+
+async def main() -> None:
+    dp.startup.register(on_startup)
+    dp.shutdown.register(on_shutdown)
+    logger.info("Starting polling…")
+    await dp.start_polling(bot, allowed_updates=["message", "callback_query"])
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

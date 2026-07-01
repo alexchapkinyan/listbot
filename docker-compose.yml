@@ -1,0 +1,36 @@
+services:
+  listbot:
+    build: .
+    container_name: listbot
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      # Named volume — Docker manages storage, avoids macOS Desktop permission issues
+      - listbot_data:/app/data
+    environment:
+      - DATABASE_URL=sqlite+aiosqlite:////app/data/listbot.db
+      - FLARESOLVERR_URL=http://flaresolverr:8191/v1
+      - PYTHONUNBUFFERED=1
+    depends_on:
+      - flaresolverr
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  flaresolverr:
+    image: ghcr.io/flaresolverr/flaresolverr:latest
+    container_name: flaresolverr
+    restart: unless-stopped
+    ports:
+      - "8191:8191"
+    environment:
+      - LOG_LEVEL=info
+      - TZ=Asia/Yerevan
+      - CAPTCHA_SOLVER=none
+
+volumes:
+  listbot_data:
+    driver: local

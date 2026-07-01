@@ -1,0 +1,17 @@
+[Unit]
+Description=ListBot — List.am Real Estate Telegram Bot
+After=network.target
+
+[Service]
+Type=simple
+User=YOUR_LINUX_USERNAME
+WorkingDirectory=/home/YOUR_LINUX_USERNAME/listbot
+EnvironmentFile=/home/YOUR_LINUX_USERNAME/listbot/.env
+ExecStart=/home/YOUR_LINUX_USERNAME/listbot/venv/bin/python bot.py
+Restart=always
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
