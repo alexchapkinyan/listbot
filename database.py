@@ -128,6 +128,7 @@ async def register_user(
                     username=username,
                     first_name=first_name,
                     target_url=config.DEFAULT_TARGET_URL,
+                    is_active=False,  # Stays inactive until category is chosen
                 ))
                 return True
 
@@ -192,6 +193,18 @@ async def deactivate_user(chat_id: int) -> None:
             user = result.scalar_one_or_none()
             if user:
                 user.is_active = False
+
+
+async def activate_user(chat_id: int) -> None:
+    """Resume a user's monitoring by setting is_active=True."""
+    async with get_session() as session:
+        async with session.begin():
+            result = await session.execute(
+                select(User).where(User.chat_id == chat_id).limit(1)
+            )
+            user = result.scalar_one_or_none()
+            if user:
+                user.is_active = True
 
 
 # ── Listing deduplication ─────────────────────────────────────────────────────

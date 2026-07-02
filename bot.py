@@ -2,14 +2,19 @@
 bot.py — Multi-user Telegram bot + per-user scraper orchestration.
 
 Each user independently:
-  /start         — register (or resume) and begin monitoring their URL
+  /start         — register (or resume); shows category selection menu
   /stop          — pause their monitoring
   /delete        — permanently remove all personal data from the bot
   /status        — view their personal stats
-  /set_url [URL] — change the list.am URL they want to monitor
+  /set_url [URL] — manually change the list.am URL (advanced)
 
 Admin only (ADMIN_CHAT_ID):
   /admin_stats   — global stats: total users, total listings delivered
+
+Category URL map (www.list.am/category/<code>):
+  Վաճառք     — Տուն: 1386  | Բնակարան: 60
+  Երկ. վարձ  — Տուն: 1377  | Բնակարան: 56
+  Օրավարձ    — Տուն: 1381  | Բնակարան: 166
 """
 
 import asyncio
@@ -33,7 +38,7 @@ from aiogram.exceptions import TelegramForbiddenError
 
 import config
 import database
-from scraper import scrape_listings, scrape_item_timestamp, is_timestamp_recent
+from scraper import scrape_listings, scrape_item_details, is_timestamp_recent
 
 logger = logging.getLogger(__name__)
 
@@ -46,10 +51,53 @@ bot = Bot(
 dp = Dispatcher()
 
 
+# ── Category URL map ──────────────────────────────────────────────────────────
+# callback_data format:  "cat_{property}_{deal}"
+#   property: house | apt
+#   deal:     sale  | rent | daily
+
+_CATEGORY_CODES: dict[tuple[str, str], int] = {
+    ("house", "sale"):  1386,
+    ("apt",  "sale"):   60,
+    ("house", "rent"):  1377,
+    ("apt",  "rent"):   56,
+    ("house", "daily"): 1381,
+    ("apt",  "daily"):  166,
+}
+
+_PROPERTY_LABELS = {"house": "🏠 Տուն", "apt": "🏢 Բնակարան"}
+_DEAL_LABELS     = {"sale": "💰 Վաճառք", "rent": "📅 Երկ. վարձ", "daily": "🌙 Օրավարձ"}
+
+
+def _build_property_keyboard() -> InlineKeyboardMarkup:
+    """Step 1 — choose property type."""
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="🏠 Տուն",      callback_data="prop_house"),
+        InlineKeyboardButton(text="🏢 Բնակարան", callback_data="prop_apt"),
+    ]])
+
+
+def _build_deal_keyboard(prop: str) -> InlineKeyboardMarkup:
+    """Step 2 — choose deal type for the selected property."""
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="💰 Վաճառք",     callback_data=f"cat_{prop}_sale"),
+        ],
+        [
+            InlineKeyboardButton(text="📅 Երկ. վարձ",  callback_data=f"cat_{prop}_rent"),
+        ],
+        [
+            InlineKeyboardButton(text="🌙 Օրավարձ",    callback_data=f"cat_{prop}_daily"),
+        ],
+    ])
+
+
 async def safe_send_message(chat_id: int, text: str, **kwargs) -> bool:
     """Send a message safely. If the user blocked the bot or chat is not found, deactivate them."""
     try:
         await bot.send_message(chat_id=chat_id, text=text, **kwargs)
+        # Move jitter sleep here to prevent flooding/rate-limiting on all Telegram sends
+        await asyncio.sleep(random.uniform(1.2, 3.0))
         return True
     except TelegramForbiddenError as exc:
         logger.warning("[Bot] User %d blocked the bot. Deactivating. Info: %s", chat_id, exc)
@@ -108,12 +156,14 @@ async def send_listing_alert(chat_id: int, item) -> bool:
     """Send a formatted listing alert to a specific user's chat."""
     # Zero-width space inside link creates a hidden image preview in Telegram
     image_prefix = f'<a href="{item.image_url}">&#8203;</a>' if item.image_url else ""
+    phone_line   = f"📞 <b>Հեռ.:</b> {item.phone}\n" if getattr(item, 'phone', '') else ""
     caption = (
-        f"{image_prefix}🏠 <b>New Real Estate Listing!</b>\n\n"
-        f"📌 <b>Title:</b> {item.title}\n"
-        f"💰 <b>Price:</b> {item.price}\n"
-        f"🕐 <b>Posted:</b> {item.timestamp or 'N/A'}\n"
-        f"🔗 <b>Link:</b> <a href=\"{item.link}\">{item.link}</a>"
+        f"{image_prefix}🏠 <b>Նոր հայտարարություն!</b>\n\n"
+        f"📌 <b>Վերնագիր:</b> {item.title}\n"
+        f"💰 <b>Գին:</b> {item.price}\n"
+        f"🕐 <b>Տեղադրված:</b> {item.timestamp or 'N/A'}\n"
+        f"{phone_line}"
+        f"🔗 <a href=\"{item.link}\">{item.link}</a>"
     )
     return await safe_send_message(
         chat_id=chat_id,
@@ -137,33 +187,77 @@ async def cmd_start(message: Message) -> None:
         first_name=user.first_name,
     )
 
-    db_user = await database.get_user(user.id)
-    url     = db_user.target_url if db_user else config.DEFAULT_TARGET_URL
-
     if is_new:
-        greeting = (
-            f"👋 Ողջույն, <b>{user.first_name or 'հարգելի օգտատեր'}՛</b>: Դուք հաջողությամբ գրանցվեցիք։\n"
-            "⏳ <i>Համակարգը պատրաստում է ձեր տվյալների բազան. "
-            "դուք կստանաք միայն այսուհետ տեղադրված նոր հայտարարությունները։</i>\n\n"
+        intro = (
+            f"👋 Ողջույն, <b>{user.first_name or 'հարգելի օգտատեր'}՛</b>\n\n"
+            "Ես ձեզ ծանուցելու եմ List.am-ի <b>նոր հայտարարությունների</b> մասին ամեն <b>3 րոպեն</b> մեկ։\n\n"
         )
-        # Silently seed so the first alert cycle is clean (no flood)
-        asyncio.create_task(seed_initial_listings(user.id, url))
     else:
-        greeting = f"✅ Բարի վերադարձ, <b>{user.first_name or 'հարգելի օգտատեր'}՛</b>:\n\n"
+        intro = (
+            f"✅ Բարի վերադարձ, <b>{user.first_name or 'հարգելի օգտատեր'}՛</b>\n\n"
+            "Ընտրեք կատեգորիա և ես կսկսեմ մոնիտորինգը։\n\n"
+        )
 
     await message.answer(
-        greeting
-        + f"🎯 <b>Մոնիտորինգի հասցեն՝</b> <a href=\"{url}\">{url}</a>\n"
-        "⏱ <b>Պարբերականությունը՝</b> 3 րոպեն մեկ\n\n"
-        "📋 <b>Հրամաններ՝</b>\n"
-        "  /status — Ձեր վիճակագրությունը\n"
-        "  /set_url [URL] — Փոխել մոնիտորինգի հասցեն\n"
-        "  /stop — Ժամանակավորապես դադարեցնել ծանուցումները (առանց տվյալների ջնջման)\n"
-        "  /reset — Մաքրել պատմությունը (վերագրանցել բոլորը)\n"
-        "  /delete — Ամբողջությամբ ջնջել ձեր հաշիվը բոտից\n"
-        "  /start — Վերսկսել ծանուցումները /stop-ից հետո"
+        intro + "📌 <b>Ընտրեք գույքի տեսակը՝</b>",
+        reply_markup=_build_property_keyboard(),
     )
     logger.info("User %d (%s) started the bot (new=%s).", user.id, user.username, is_new)
+
+
+# ── Category selection — Step 1: property type ────────────────────────────────
+
+@dp.callback_query(F.data.startswith("prop_"))
+async def cb_select_property(callback: CallbackQuery) -> None:
+    prop = callback.data.split("_", 1)[1]  # "house" or "apt"
+    label = _PROPERTY_LABELS.get(prop, prop)
+
+    await callback.message.edit_text(
+        f"🏷 <b>Ընտրված՝</b> {label}\n\n"
+        "📋 <b>Ընտրեք գործարքի տեսակը՝</b>",
+        reply_markup=_build_deal_keyboard(prop),
+    )
+    await callback.answer()
+
+
+# ── Category selection — Step 2: deal type ───────────────────────────────────
+
+@dp.callback_query(F.data.startswith("cat_"))
+async def cb_select_category(callback: CallbackQuery) -> None:
+    _, prop, deal = callback.data.split("_", 2)  # e.g. "cat", "house", "sale"
+    code = _CATEGORY_CODES.get((prop, deal))
+
+    if not code:
+        await callback.answer("⚠️ Անհայտ կատեգորիա", show_alert=True)
+        return
+
+    url = f"https://www.list.am/category/{code}"
+    chat_id = callback.from_user.id
+
+    prop_label = _PROPERTY_LABELS.get(prop, prop)
+    deal_label = _DEAL_LABELS.get(deal, deal)
+
+    # Save URL, then activate monitoring (user was inactive until now)
+    await database.set_user_url(chat_id, url)
+    await database.activate_user(chat_id)
+
+    await callback.message.edit_text(
+        f"✅ <b>Կատեգորիան ընտրված է։</b>\n\n"
+        f"🏷 <b>Տեսակ՝</b> {prop_label}\n"
+        f"📋 <b>Գործարք՝</b> {deal_label}\n"
+        f"🔗 <b>Հղում՝</b> <a href=\"{url}\">{url}</a>\n\n"
+        "⏳ <i>Համակարգը պատրաստվում է․ կստանաք միայն <b>նոր</b> հայտարարությունները։</i>\n\n"
+        "📋 <b>Հրամաններ՝</b>\n"
+        "  /start — Փոխել կատեգորիան\n"
+        "  /stop — Ժամ. դադարեցնել ծանուցումները\n"
+        "  /status — Ձեր վիճակագրությունը\n"
+        "  /delete — Ջնջել հաշիվը"
+    )
+    await callback.answer()
+
+    # Silent seed so first cycle doesn't flood
+    asyncio.create_task(seed_initial_listings(chat_id, url))
+    logger.info("User %d selected category %s (prop=%s, deal=%s, url=%s).", chat_id, code, prop, deal, url)
 
 
 @dp.message(Command("stop"))
@@ -412,8 +506,25 @@ async def scrape_loop() -> None:
 
                         for item in user_new_items:
                             try:
+                                # Pre-check: if list page timestamp is present and not recent, skip detail page scrape
+                                if item.timestamp and item.timestamp != "N/A" and not is_timestamp_recent(item.timestamp):
+                                    logger.info(
+                                        "[Loop] Skipping old listing %s for user %d (ts=%s) [pre-check]",
+                                        item.listing_id, user.chat_id, item.timestamp,
+                                    )
+                                    await database.save_seen_listing(
+                                        chat_id=user.chat_id,
+                                        listing_id=item.listing_id,
+                                        title=item.title,
+                                        price=item.price,
+                                        link=item.link,
+                                        image_url=item.image_url,
+                                        timestamp=item.timestamp,
+                                    )
+                                    continue
+
                                 # Fetch the exact creation/update timestamp from the detail page
-                                item.timestamp = await scrape_item_timestamp(item.listing_id)
+                                item.timestamp, item.phone = await scrape_item_details(item.listing_id)
 
                                 # Always mark as seen so we never re-check this listing
                                 await database.save_seen_listing(
@@ -440,8 +551,6 @@ async def scrape_loop() -> None:
                                     break  # User blocked us; stop delivering
 
                                 actually_sent += 1
-                                # Small jitter between messages to prevent flooding
-                                await asyncio.sleep(random.uniform(1.2, 3.0))
 
                             except Exception as exc:
                                 logger.error(

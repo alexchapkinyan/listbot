@@ -41,6 +41,7 @@ class ListingItem:
     link:       str
     image_url:  str
     timestamp:  str
+    phone:      str  = ""    # Seller's phone number (from detail page)
     is_agency:  bool = False  # True when the listing belongs to a real-estate agency
 
 
@@ -406,6 +407,63 @@ def _extract_timestamp_from_html(html: str) -> str:
     return " | ".join(parts) if parts else "N/A"
 
 
+async def _fetch_phone_for_listing(listing_id: str, session) -> str:
+    """
+    Fetch the seller's phone number via list.am's AJAX phone-reveal endpoint.
+
+    list.am loads phone numbers dynamically: clicking "Զանգահարել" triggers
+    GET /rtam?i={id}&_rtt=1  which returns an HTML snippet containing
+      <a href="tel:XXXXXXXXX" class="phone-number">...</a>
+    We extract the number from the tel: href or from the visible text.
+    """
+    url = f"https://www.list.am/rtam?i={listing_id}&_rtt=1"
+    headers = {
+        "Referer":           f"https://www.list.am/item/{listing_id}",
+        "X-Requested-With":  "XMLHttpRequest",
+        "Accept":            "text/html, */*",
+    }
+    try:
+        r = await asyncio.wait_for(
+            session.get(url, headers=headers, timeout=8),
+            timeout=10,
+        )
+        if r.status_code != 200 or not r.text:
+            return ""
+        soup = BeautifulSoup(r.text, "lxml")
+
+        # Primary: href="tel:XXXXXXX" — most reliable
+        tel_links = soup.select("a[href^='tel:']")
+        numbers = []
+        for a in tel_links:
+            raw = a.get("href", "").replace("tel:", "").strip()
+            if raw and re.match(r"[\d\+\(\)]{6,}", raw):
+                numbers.append(raw)
+
+        if numbers:
+            # Format nicely: local 0XX-XX-XX-XX  →  +374 XX XXXXXX
+            formatted = []
+            for n in numbers:
+                digits = re.sub(r"\D", "", n)
+                if digits.startswith("0") and len(digits) == 9:
+                    n = f"+374 {digits[1:3]} {digits[3:6]}-{digits[6:]}"
+                elif digits.startswith("374") and len(digits) == 11:
+                    n = f"+{digits[:3]} {digits[3:5]} {digits[5:8]}-{digits[8:]}"
+                formatted.append(n)
+            return " / ".join(formatted)
+
+        # Fallback: visible text inside .phone-number elements
+        text_el = soup.select_one(".phone-number-section, .phone-number, .phn")
+        if text_el:
+            text = text_el.get_text(strip=True)
+            m = re.search(r"[\d\(\)\+\-\s]{7,18}", text)
+            if m:
+                return m.group(0).strip()
+
+    except Exception as e:
+        logger.debug("[Scraper] Phone fetch failed for %s: %s", listing_id, e)
+    return ""
+
+
 def is_timestamp_recent(timestamp_str: str, max_age_minutes: int = 6) -> bool:
     """
     Check if the timestamp string indicates a listing updated or posted in the last 6 minutes.
@@ -480,14 +538,15 @@ def is_timestamp_recent(timestamp_str: str, max_age_minutes: int = 6) -> bool:
 
 
 
-async def scrape_item_timestamp(listing_id: str) -> str:
+async def scrape_item_details(listing_id: str) -> tuple[str, str]:
     """
-    Fetch an individual listing page and return its post/update timestamp.
+    Fetch an individual listing page and return (timestamp, phone).
 
-    Strategy (fastest-first):
-      1. curl_cffi with Chrome impersonation (~0.3-0.5 s per request).
-         Item detail pages on list.am usually don't trigger Cloudflare challenges.
-      2. FlareSolverr — only when the fast path returns a Cloudflare wall.
+    Strategy:
+      1. curl_cffi fast path — gets timestamp from item page HTML and phone
+         from the /rtam AJAX endpoint (both in one session, concurrently).
+      2. FlareSolverr / Playwright slow path — only for the timestamp if the
+         fast path fails; phone is always fetched via /rtam directly.
     """
     url = f"https://www.list.am/item/{listing_id}"
 
@@ -495,16 +554,25 @@ async def scrape_item_timestamp(listing_id: str) -> str:
     try:
         from curl_cffi.requests import AsyncSession as CurlSession
         async with CurlSession(impersonate="chrome124") as s:
-            r = await asyncio.wait_for(s.get(url, timeout=10), timeout=12)
-            if r.status_code == 200 and len(r.text or "") > 500:
-                result = _extract_timestamp_from_html(r.text)
-                if result != "N/A":
-                    logger.debug("[Scraper] Timestamp for %s via curl_cffi: %s", listing_id, result)
-                    return result
-    except Exception as e:
-        logger.debug("[Scraper] curl_cffi timestamp fetch failed for %s: %s", listing_id, e)
+            # Fetch detail page (timestamp) and AJAX phone endpoint concurrently
+            page_resp, phone = await asyncio.gather(
+                asyncio.wait_for(s.get(url, timeout=10), timeout=12),
+                _fetch_phone_for_listing(listing_id, s),
+            )
 
-    # ── Slow path via FlareSolverr ────────────────────────────────────────────
+            if page_resp.status_code == 200 and len(page_resp.text or "") > 500:
+                ts = _extract_timestamp_from_html(page_resp.text)
+                logger.debug(
+                    "[Scraper] Details for %s via curl_cffi: ts=%s phone=%s",
+                    listing_id, ts, phone or "n/a"
+                )
+                return ts, phone
+    except Exception as e:
+        logger.debug("[Scraper] curl_cffi details fetch failed for %s: %s", listing_id, e)
+
+    # ── Slow path for timestamp; phone always via direct AJAX ─────────────────
+    timestamp = "N/A"
+    phone     = ""
     try:
         proxy = proxy_cycler.current()
         if config.FLARESOLVERR_URL:
@@ -513,9 +581,20 @@ async def scrape_item_timestamp(listing_id: str) -> str:
             status, html = await _scrape_playwright(url, proxy)
 
         if status in (200, 201) and html:
-            result = _extract_timestamp_from_html(html)
-            logger.debug("[Scraper] Timestamp for %s via FlareSolverr: %s", listing_id, result)
-            return result
+            timestamp = _extract_timestamp_from_html(html)
+            phone     = _extract_phone_from_html(html)
+            logger.debug(
+                "[Scraper] Details for %s via slow path: ts=%s phone=%s",
+                listing_id, timestamp, phone or "n/a"
+            )
     except Exception as e:
-        logger.warning("[Scraper] Failed to fetch timestamp for %s: %s", listing_id, e)
-    return "N/A"
+        logger.warning("[Scraper] Failed to fetch details for %s: %s", listing_id, e)
+
+    return timestamp, phone
+
+
+# Keep backward-compat alias so nothing else breaks
+async def scrape_item_timestamp(listing_id: str) -> str:
+    """Deprecated: use scrape_item_details() instead."""
+    ts, _ = await scrape_item_details(listing_id)
+    return ts
