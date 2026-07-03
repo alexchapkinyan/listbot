@@ -27,18 +27,22 @@ from typing import Optional
 from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.filters import Command
+from aiogram.filters import Command, CommandObject
 from aiogram.types import (
     Message,
     CallbackQuery,
     InlineKeyboardMarkup,
     InlineKeyboardButton,
+    BufferedInputFile,
+    TelegramObject,
 )
 from aiogram.exceptions import TelegramForbiddenError
+from aiogram.dispatcher.middlewares.base import BaseMiddleware
 
 import config
 import database
 from scraper import scrape_listings, scrape_item_details, is_timestamp_recent
+from pdf_brochure import generate_brochure_pdf
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +53,59 @@ bot = Bot(
     default=DefaultBotProperties(parse_mode=ParseMode.HTML),
 )
 dp = Dispatcher()
+
+
+# ── Access-control middleware ─────────────────────────────────────────────────
+
+class AccessMiddleware(BaseMiddleware):
+    """
+    Outer middleware that enforces is_allowed before any handler runs.
+
+    Always allowed through:
+      - /start messages — so new users can redeem their invite token.
+      - The Admin ID   — always has full access.
+    """
+
+    async def __call__(self, handler, event: TelegramObject, data: dict):
+        user = None
+        is_start_cmd = False
+
+        if isinstance(event, Message):
+            user = event.from_user
+            text = (event.text or "").strip()
+            if text.startswith("/start"):
+                is_start_cmd = True
+        elif isinstance(event, CallbackQuery):
+            user = event.from_user
+
+        if user is None:
+            return await handler(event, data)
+
+        # Admin always passes
+        if user.id == config.ADMIN_CHAT_ID:
+            return await handler(event, data)
+
+        # /start always passes (token validation happens inside the handler)
+        if is_start_cmd:
+            return await handler(event, data)
+
+        # Everyone else must be allowed
+        if await database.is_user_allowed(user.id):
+            return await handler(event, data)
+
+        # Blocked
+        if isinstance(event, Message):
+            await event.answer(
+                "❌ <b>Մուտքն արգելված է։</b>\n\n"
+                "Բոտից օգտվելու համար ձեզ անհրաժեշտ է <b>հրավերի կոդ</b> (Invite Token)։\n\n"
+                "<code>/start YOUR_TOKEN</code>"
+            )
+        elif isinstance(event, CallbackQuery):
+            await event.answer(
+                "❌ Դուք չունեք թույլտվություն։",
+                show_alert=True
+            )
+
 
 
 # ── Category URL map ──────────────────────────────────────────────────────────
@@ -90,6 +147,20 @@ def _build_deal_keyboard(prop: str) -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="🌙 Օրավարձ",    callback_data=f"cat_{prop}_daily"),
         ],
     ])
+
+
+def _build_pdf_keyboard(listing_id: str) -> InlineKeyboardMarkup:
+    """Inline keyboard attached to every listing alert with PDF generation options."""
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(
+            text="📄 PDF (Հաճախորդ)",
+            callback_data=f"pdf_client_{listing_id}",
+        ),
+        InlineKeyboardButton(
+            text="📋 PDF (Գործակալ)",
+            callback_data=f"pdf_agent_{listing_id}",
+        ),
+    ]])
 
 
 async def safe_send_message(chat_id: int, text: str, **kwargs) -> bool:
@@ -165,44 +236,99 @@ async def send_listing_alert(chat_id: int, item) -> bool:
         f"{phone_line}"
         f"🔗 <a href=\"{item.link}\">{item.link}</a>"
     )
-    return await safe_send_message(
-        chat_id=chat_id,
-        text=caption,
-        disable_web_page_preview=False,
-    )
+    try:
+        await bot.send_message(
+            chat_id=chat_id,
+            text=caption,
+            disable_web_page_preview=False,
+            reply_markup=_build_pdf_keyboard(item.listing_id),
+        )
+        await asyncio.sleep(random.uniform(1.2, 3.0))
+        return True
+    except TelegramForbiddenError as exc:
+        logger.warning("[Bot] User %d blocked the bot. Deactivating. Info: %s", chat_id, exc)
+        await database.deactivate_user(chat_id)
+    except Exception as exc:
+        exc_str = str(exc).lower()
+        if "forbidden" in exc_str or "blocked" in exc_str or "chat not found" in exc_str:
+            logger.warning("[Bot] User %d unreachable. Deactivating. Info: %s", chat_id, exc)
+            await database.deactivate_user(chat_id)
+        else:
+            logger.error("[Bot] Failed to send message to user %d: %s", chat_id, exc)
+    return False
 
 
 
 # ── Commands — open to all users ──────────────────────────────────────────────
 
 @dp.message(Command("start"))
-async def cmd_start(message: Message) -> None:
+async def cmd_start(message: Message, command: CommandObject) -> None:
+    """
+    /start entry-point. Two flows:
+      A) No argument — if already allowed, show category menu. Otherwise, Access Denied.
+      B) /start <token> — validate token; if valid, grant access and show welcome.
+    """
     user = message.from_user
     if not user:
         return
 
-    is_new = await database.register_user(
-        chat_id=user.id,
-        username=user.username,
-        first_name=user.first_name,
-    )
+    token_arg = (command.args or "").strip()
 
-    if is_new:
-        intro = (
-            f"👋 Ողջույն, <b>{user.first_name or 'հարգելի օգտատեր'}՛</b>\n\n"
-            "Ես ձեզ ծանուցելու եմ List.am-ի <b>նոր հայտարարությունների</b> մասին ամեն <b>3 րոպեն</b> մեկ։\n\n"
+    # ── Flow B: Token redemption ──────────────────────────────────────────────
+    if token_arg:
+        valid = await database.validate_and_use_token(token_arg)
+        if not valid:
+            await message.answer(
+                f"⚠️ <b>Անվավեր կամ օգտագործված կոդ՝</b>\n\n"
+                f"<code>{token_arg}</code>\n\n"
+                f"Կարող եք ստանալ նոր հրավերի կոդ ադմինիստրատորից։"
+            )
+            return
+
+        is_new = await database.grant_access_and_register(
+            chat_id=user.id,
+            username=user.username,
+            first_name=user.first_name,
         )
+        logger.info("User %d (%s) redeemed token %r (new=%s).", user.id, user.username, token_arg, is_new)
+        intro = (
+            f"🎉 <b>Բարի գալուստ, {user.first_name or 'հարգելի օգտատեր'}՛</b>\n\n"
+            "🔑 <i>Հրավերի կոդը հաջողությամբ կիրառվել է, և դուք կարող եք օգտվել բոտից։ Ընտրեք կատեգորիա և ես կսկսեմ մոնիտորինգը։</i>\n\n"
+        )
+
+    # ── Flow A: No token ──────────────────────────────────────────────────────
     else:
-        intro = (
-            f"✅ Բարի վերադարձ, <b>{user.first_name or 'հարգելի օգտատեր'}՛</b>\n\n"
-            "Ընտրեք կատեգորիա և ես կսկսեմ մոնիտորինգը։\n\n"
+        allowed = await database.is_user_allowed(user.id)
+        if not allowed:
+            await message.answer(
+                "❌ <b>Մուտքն արգելված է։</b>\n\n"
+                "Բոտից օգտվելու համար ձեզ անհրաժեշտ է <b>հրավերի կոդ</b> (Invite Token)։\n\n"
+                "<i>Ստացեք հրավերի կոդը Ադմինիստրատորից և սկսեք բոտը հետևյալ կերպ՝</i>\n"
+                "<code>/start YOUR_TOKEN</code>"
+            )
+            return
+
+        is_new = await database.register_user(
+            chat_id=user.id,
+            username=user.username,
+            first_name=user.first_name,
         )
+        if is_new:
+            intro = (
+                f"👋 Ողջույն, <b>{user.first_name or 'հարգելի օգտատեր'}՛</b>\n\n"
+                "Ես ձեզ ծանուցելու եմ List.am-ի <b>նոր հայտարարությունների</b> մասին ամեն <b>3 րոպեն</b> մեկ։\n\n"
+            )
+        else:
+            intro = (
+                f"✅ Բարի վերադարձ, <b>{user.first_name or 'հարգելի օգտատեր'}՛</b>\n\n"
+                "Ընտրեք կատեգորիա և ես կսկսեմ մոնիտորինգը։\n\n"
+            )
 
     await message.answer(
         intro + "📌 <b>Ընտրեք գույքի տեսակը՝</b>",
         reply_markup=_build_property_keyboard(),
     )
-    logger.info("User %d (%s) started the bot (new=%s).", user.id, user.username, is_new)
+    logger.info("User %d (%s) started the bot (token=%r).", user.id, user.username, token_arg or None)
 
 
 # ── Category selection — Step 1: property type ────────────────────────────────
@@ -345,6 +471,122 @@ async def cb_cancel_delete(callback: CallbackQuery) -> None:
     await callback.answer()
 
 
+# ── PDF brochure callbacks ────────────────────────────────────────────────────
+
+def _generate_pdf_filename(full_address: str, area_sqm: str, title: str, version_suffix: str) -> str:
+    """Generate a sanitized, descriptive filename containing district/region and sqm."""
+    region = ""
+    if full_address:
+        parts = [p.strip() for p in full_address.split(",") if p.strip()]
+        if len(parts) >= 2:
+            region = parts[1]
+        elif len(parts) == 1:
+            region = parts[0]
+            
+    if not region and title and " — " in title:
+        region = title.split(" — ")[-1].strip()
+
+    if not region:
+        region = "Գույք"
+        
+    area = area_sqm.strip() if area_sqm else ""
+    if area:
+        # Remove anything in parentheses (e.g. "(ընդհանուր)", "(կառուցապատված)")
+        import re
+        area = re.sub(r'\(.*?\)', '', area).strip()
+        if "ք.մ." not in area and "քմ" not in area and "sq" not in area.lower():
+            area = f"{area} ք.մ."
+            
+    if area:
+        base_name = f"{region}, {area} ({version_suffix})"
+    else:
+        base_name = f"{region} ({version_suffix})"
+        
+    import re
+    sanitized = re.sub(r'[\\/*?:"<>|]', "", base_name)
+    sanitized = re.sub(r'\s+', " ", sanitized).strip()
+    return f"{sanitized}.pdf"
+
+
+@dp.callback_query(F.data.startswith("pdf_client_"))
+async def cb_pdf_client(callback: CallbackQuery) -> None:
+    """Generate a white-label (client) PDF brochure for the listing."""
+    await callback.answer("⏳ Պատրաստում ենք PDF-ը...", show_alert=False)
+    listing_id = callback.data.removeprefix("pdf_client_")
+    msg = callback.message
+
+    # Extract title/price/timestamp from the original message text if possible
+    title = price = timestamp = "N/A"
+    if msg and msg.text:
+        for line in msg.text.splitlines():
+            if "Վերնագիր:" in line:
+                title = line.split(":", 1)[-1].strip()
+            elif "Գին:" in line:
+                price = line.split(":", 1)[-1].strip()
+            elif "Տեղադրված:" in line:
+                timestamp = line.split(":", 1)[-1].strip()
+
+    try:
+        pdf_bytes, area_sqm, full_address, owner_name = await generate_brochure_pdf(
+            listing_id=listing_id,
+            title=title,
+            price=price,
+            timestamp=timestamp,
+            is_agent_version=False,
+        )
+        filename = _generate_pdf_filename(full_address, area_sqm, title, "Հաճախորդ")
+        await bot.send_document(
+            chat_id=callback.from_user.id,
+            document=BufferedInputFile(pdf_bytes, filename=filename),
+            caption=f"📄 <b>PDF Brochure</b> — {title}\n<i>Հաճախորդի տարբերակ (white-label)</i>",
+        )
+    except Exception as exc:
+        logger.error("[PDF] Client brochure error for %s: %s", listing_id, exc)
+        await bot.send_message(
+            callback.from_user.id,
+            f"❌ PDF-ի ստեղծումը ձախողվեց։ Խնդրում ենք կրկին փորձել։\n<code>{exc}</code>",
+        )
+
+
+@dp.callback_query(F.data.startswith("pdf_agent_"))
+async def cb_pdf_agent(callback: CallbackQuery) -> None:
+    """Generate a full-detail (agent) PDF brochure for the listing."""
+    await callback.answer("⏳ Պատրաստում ենք PDF-ը...", show_alert=False)
+    listing_id = callback.data.removeprefix("pdf_agent_")
+    msg = callback.message
+
+    title = price = timestamp = "N/A"
+    if msg and msg.text:
+        for line in msg.text.splitlines():
+            if "Վերնագիր:" in line:
+                title = line.split(":", 1)[-1].strip()
+            elif "Գին:" in line:
+                price = line.split(":", 1)[-1].strip()
+            elif "Տեղադրված:" in line:
+                timestamp = line.split(":", 1)[-1].strip()
+
+    try:
+        pdf_bytes, area_sqm, full_address, owner_name = await generate_brochure_pdf(
+            listing_id=listing_id,
+            title=title,
+            price=price,
+            timestamp=timestamp,
+            is_agent_version=True,
+        )
+        filename = _generate_pdf_filename(full_address, area_sqm, title, "Գործակալ")
+        await bot.send_document(
+            chat_id=callback.from_user.id,
+            document=BufferedInputFile(pdf_bytes, filename=filename),
+            caption=f"📋 <b>PDF Brochure</b> — {title}\n<i>Գործակալի տարբերակ (մանրամասն)</i>",
+        )
+    except Exception as exc:
+        logger.error("[PDF] Agent brochure error for %s: %s", listing_id, exc)
+        await bot.send_message(
+            callback.from_user.id,
+            f"❌ PDF-ի ստեղծումը ձախողվեց։ Խնդրում ենք կրկին փորձել։\n<code>{exc}</code>",
+        )
+
+
 @dp.message(Command("status"))
 async def cmd_status(message: Message) -> None:
     if not message.from_user:
@@ -440,7 +682,117 @@ async def cmd_admin_stats(message: Message) -> None:
     )
 
 
+# ── Admin: token generation ───────────────────────────────────────────────────
+
+@dp.message(Command("generate_token"))
+async def cmd_generate_token(message: Message) -> None:
+    """Generate a single-use 6-character invite token (Admin only)."""
+    if not message.from_user or message.from_user.id != config.ADMIN_CHAT_ID:
+        return
+
+    token = await database.create_invite_token()
+    await message.answer(
+        "🎟 <b>Նոր հրավերի կոդ</b>\n\n"
+        f"<code>{token}</code>\n\n"
+        "Ուղարկեք այս կոդը բոտին միանալու համար՝\n"
+        f"<code>/start {token}</code>\n\n"
+        "<i>Կարող է օգտագործվել <b>մեկ անգամ</b> միայն։</i>"
+    )
+    logger.info("Admin generated invite token: %s", token)
+
+
+# ── Admin: manual grant / revoke ─────────────────────────────────────────────
+
+@dp.message(Command("grant"))
+async def cmd_grant(message: Message, command: CommandObject) -> None:
+    """/grant <user_id>  — Manually whitelist a user ID (Admin only)."""
+    if not message.from_user or message.from_user.id != config.ADMIN_CHAT_ID:
+        return
+
+    raw = (command.args or "").strip()
+    if not raw.isdigit():
+        await message.answer(
+            "⚠️ <b>Ձևաչափը սխալ է:</b>\n<code>/grant 123456789</code>"
+        )
+        return
+
+    uid = int(raw)
+    existed = await database.set_user_allowed(uid, True)
+    if existed:
+        await message.answer(f"✅ Օգտատեր <code>{uid}</code>-ի մուտքը <b>բացվել է</b>։")
+    else:
+        await message.answer(
+            f"⚠️ <code>{uid}</code> ID-ով օգտատեր բազայում չկա: Նա պետք է գոնե մեկ անգամ սեղմի /start կամ օգտագործի հրավերի կոդ:"
+        )
+    logger.info("Admin granted access to user %d (existed=%s).", uid, existed)
+
+
+@dp.message(Command("revoke"))
+async def cmd_revoke(message: Message, command: CommandObject) -> None:
+    """/revoke <user_id>  — Block a user (Admin only)."""
+    if not message.from_user or message.from_user.id != config.ADMIN_CHAT_ID:
+        return
+
+    raw = (command.args or "").strip()
+    if not raw.isdigit():
+        await message.answer(
+            "⚠️ <b>Ձևաչափը սխալ է:</b>\n<code>/revoke 123456789</code>"
+        )
+        return
+
+    uid = int(raw)
+    if uid == config.ADMIN_CHAT_ID or uid in config.ALLOWED_USER_IDS:
+        await message.answer(
+            "⚠️ Ադմինիստրատորի կամ լիազորված օգտատերերի մուտքը հնարավոր չէ սահմանափակել:"
+        )
+        return
+
+    existed = await database.set_user_allowed(uid, False)
+    if existed:
+        await message.answer(f"🚫 Օգտատեր <code>{uid}</code>-ի մուտքը <b>արգելափակվել է</b>։")
+    else:
+        await message.answer(f"⚠️ <code>{uid}</code> ID-ով օգտատեր բազայում չկա:")
+    logger.info("Admin revoked access for user %d (existed=%s).", uid, existed)
+
+
+@dp.message(Command("users"))
+async def cmd_users(message: Message) -> None:
+    """/users — List all allowed users (Admin only)."""
+    if not message.from_user or message.from_user.id != config.ADMIN_CHAT_ID:
+        return
+
+    allowed_users = await database.get_allowed_users()
+
+    if not allowed_users:
+        await message.answer("📋 Թույլատրված օգտատերեր չկան։")
+        return
+
+    lines = ["👥 <b>Թույլատրված օգտատերեր</b>\n"]
+    for i, u in enumerate(allowed_users, start=1):
+        name = (u.first_name or "—").strip()
+        username = f"@{u.username}" if u.username else "—"
+        lines.append(
+            f"{i}. <b>{name}</b>\n"
+            f"   👤 {username}\n"
+            f"   🆔 <code>{u.chat_id}</code>\n"
+        )
+
+    # Send in chunks to respect Telegram's 4096-char limit
+    chunk: list[str] = [lines[0]]
+    for entry in lines[1:]:
+        if len("\n".join(chunk)) + len(entry) > 3800:
+            await message.answer("\n".join(chunk))
+            chunk = []
+        chunk.append(entry)
+    if chunk:
+        await message.answer("\n".join(chunk))
+
+    logger.info("Admin requested user list (%d users).", len(allowed_users))
+
+
+
 # ── Multi-user scrape loop ────────────────────────────────────────────────────
+
 
 async def scrape_loop() -> None:
     """
@@ -603,6 +955,9 @@ _scrape_task: Optional[asyncio.Task] = None
 async def on_startup() -> None:
     global _scrape_task
     await database.init_db()
+    
+    count = await database.deactivate_all_users()
+    logger.info("Startup: deactivated %d user(s). They must /start to resume.", count)
     logger.info("Multi-user ListBot started. Admin ID: %d", config.ADMIN_CHAT_ID)
 
     try:
@@ -631,6 +986,10 @@ async def on_shutdown() -> None:
 # ── Entry point ───────────────────────────────────────────────────────────────
 
 async def main() -> None:
+    # Register access-control middleware on both message and callback_query updates
+    dp.message.middleware(AccessMiddleware())
+    dp.callback_query.middleware(AccessMiddleware())
+
     dp.startup.register(on_startup)
     dp.shutdown.register(on_shutdown)
     logger.info("Starting polling…")

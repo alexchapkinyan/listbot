@@ -16,6 +16,10 @@ load_dotenv(BASE_DIR / ".env")
 TELEGRAM_BOT_TOKEN: str = os.environ["TELEGRAM_BOT_TOKEN"]
 ADMIN_CHAT_ID: int = int(os.environ["ADMIN_CHAT_ID"])
 
+# Users who are permanently pre-approved (never need an invite token).
+# The Admin ID is always included; add any other permanent IDs here.
+ALLOWED_USER_IDS: list[int] = [6886560403, 6392471143]
+
 # ── Scraper target ────────────────────────────────────────────────────────────
 # Default: Real estate (Apartments for rent) — override via /set_url command
 DEFAULT_TARGET_URL: str = os.getenv(
