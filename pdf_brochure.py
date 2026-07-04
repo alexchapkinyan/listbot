@@ -164,8 +164,8 @@ async def _scrape_listing_detail(listing_id: str) -> dict:
                 result["description"] = desc_el.get_text(separator="\n", strip=True)
 
             # Gallery: regex over raw HTML, deduplicate by image ID, prefer .jpg
-            # Note: s\d* matches s.list.am, s1.list.am, s2.list.am, etc.
-            matches = re.findall(r'//s\d*\.list\.am/f/([^\s"\'>< ),;]+)', raw_html)
+            # list.am uses both s.list.am and img.list.am CDN hostnames
+            matches = re.findall(r'//(?:s\d*|img)\.list\.am/f/([^\s"\'>< ),;]+)', raw_html)
             seen_ids: set = set()
             gallery_urls: list = []
             for m in matches:
@@ -174,8 +174,6 @@ async def _scrape_listing_detail(listing_id: str) -> dict:
                     continue
                 seen_ids.add(img_id)
                 gallery_urls.append(f"https://s.list.am/f/{img_id}.jpg")
-                if len(gallery_urls) >= 8:
-                    break
             if not gallery_urls:
                 for meta in soup.find_all("meta", property="og:image"):
                     content = meta.get("content", "")
@@ -198,17 +196,29 @@ async def _scrape_listing_detail(listing_id: str) -> dict:
                     wrapper = item.select_one(".bo34.attr-info-wraper")
                     if not wrapper:
                         continue
-                    parts = [t.strip() for t in wrapper.get_text(separator="|||").split("|||") if t.strip()]
-                    if parts:
-                        rows.append(parts)
-                        if len(parts) >= 2 and "մակերես" in parts[0].lower():
-                            result["area_sqm"] = parts[1]
+                    raw_parts = [t.strip() for t in wrapper.get_text(separator="|||").split("|||") if t.strip()]
+                    if not raw_parts:
+                        continue
+                    if len(raw_parts) >= 2:
+                        first, second = raw_parts[0], raw_parts[1]
+                        # Heuristic: if first part starts with a digit or unit char,
+                        # it's the value (e.g. "58 քմ", "4", "2.7 մ").
+                        # In that case swap so we have [label, value] order.
+                        first_char = first[0] if first else ""
+                        if first_char.isdigit() or first_char in ("+", "-"):
+                            parts = [second, first]  # swap: [label, value]
+                        else:
+                            parts = [first, second]  # already [label, value]
+                        # Detect area: label contains 'մակերես'
+                        if "մակերես" in parts[0].lower() and not result["area_sqm"]:
+                            # value is in parts[1], strip parenthetical suffixes
+                            area_raw = re.sub(r'\(.*?\)', '', parts[1]).strip()
+                            result["area_sqm"] = area_raw
+                    else:
+                        parts = raw_parts  # single-value checkmark items
+                    rows.append(parts)
                 if rows:
                     label = _classify_group(rows)
-                    if label == "Հիմնական" and not result["area_sqm"] and rows[0]:
-                        candidate = rows[0][1] if len(rows[0]) >= 2 else rows[0][0]
-                        if any(c.isdigit() for c in candidate) and not any(kw in candidate.lower() for kw in ["մակերես", "area", "площадь"]):
-                            result["area_sqm"] = candidate
                     spec_groups.append((label, rows))
 
             # Sort specification groups to display in standard logical order
