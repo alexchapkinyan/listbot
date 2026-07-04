@@ -829,8 +829,9 @@ async def scrape_loop() -> None:
                         logger.error("[Loop] Scrape failed for %s: %s", url, exc)
                         items = []
 
-                    # Deliver new listings to each watcher of this URL
-                    for user in watching_users:
+                    # Deliver new listings to each watcher of this URL — in parallel.
+                    # Each user's delivery runs concurrently; errors are isolated per-user.
+                    async def _deliver_to_user(user) -> None:
                         try:
                             # Single batch query to filter all new listing IDs at once
                             listing_ids = [item.listing_id for item in items]
@@ -843,14 +844,18 @@ async def scrape_loop() -> None:
                         # Safety guard: if user has NO seen listings, their seed hasn't
                         # completed yet (or failed). Trigger a silent seed and skip this
                         # cycle to avoid flooding them with every listing on the page.
-                        seen_count = await database.get_user_seen_count(user.chat_id)
+                        try:
+                            seen_count = await database.get_user_seen_count(user.chat_id)
+                        except Exception as exc:
+                            logger.error("[Loop] Error getting seen count for user %d: %s", user.chat_id, exc)
+                            return
                         if seen_count == 0 and len(items) > 5:
                             logger.info(
                                 "[Loop] User %d has 0 seen listings — triggering silent seed, skipping delivery.",
                                 user.chat_id,
                             )
                             asyncio.create_task(seed_initial_listings(user.chat_id, url))
-                            continue
+                            return
 
                         # Separate listings: fetch timestamps and filter by recency
                         actually_sent = 0
@@ -927,6 +932,15 @@ async def scrape_loop() -> None:
                                     )
                                 )
                                 logger.info("[Loop] Sent %d recent alerts to user %d.", actually_sent, user.chat_id)
+
+                    # Wrap each user's coroutine so one failure never aborts the batch
+                    async def _safe_deliver(user) -> None:
+                        try:
+                            await _deliver_to_user(user)
+                        except Exception as exc:
+                            logger.error("[Loop] Unhandled error delivering to user %d: %s", user.chat_id, exc)
+
+                    await asyncio.gather(*[_safe_deliver(u) for u in watching_users])
 
 
                     # Brief pause between scraping different URLs
