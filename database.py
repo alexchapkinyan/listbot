@@ -81,6 +81,7 @@ class SeenListing(Base):
     link          = Column(Text,       nullable=True)
     image_url     = Column(Text,       nullable=True)
     timestamp_str = Column(String(64), nullable=True)
+    phone         = Column(String(128),nullable=True)
     seen_at       = Column(DateTime,   default=lambda: datetime.now(timezone.utc))
 
     __table_args__ = (
@@ -102,6 +103,19 @@ class UserListingAction(Base):
     is_called   = Column(Boolean,    default=False, nullable=False)
 
 
+class ListamSession(Base):
+    """
+    Per-user authenticated List.am session.
+    Stores the cookies (JSON) and user-agent obtained after a successful login,
+    so we never re-login unless the session has expired or become invalid.
+    """
+    __tablename__ = "listam_sessions"
+
+    chat_id      = Column(BigInteger, primary_key=True)
+    cookies_json = Column(Text,       nullable=False)
+    user_agent   = Column(Text,       nullable=True)
+    created_at   = Column(DateTime,   default=lambda: datetime.now(timezone.utc))
+    expires_at   = Column(DateTime,   nullable=False)
 
 # ── Engine & Session factory ──────────────────────────────────────────────────
 
@@ -122,9 +136,9 @@ async def init_db() -> None:
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
 
-        # ── Safe migration: add is_allowed column if it doesn’t exist yet ─────────────
-        # SQLite’s ALTER TABLE only supports ADD COLUMN; we catch the error
-        # gracefully so a fresh DB (column already there) is unaffected.
+        # ── Safe migrations ─────────────────────────────────────────────────────────
+        # SQLite’s ALTER TABLE only supports ADD COLUMN; we catch the errors
+        # gracefully so a fresh DB is unaffected.
         try:
             await conn.execute(
                 __import__("sqlalchemy", fromlist=["text"]).text(
@@ -133,7 +147,27 @@ async def init_db() -> None:
             )
             logger.info("DB migration: added is_allowed column to users.")
         except Exception:
+            pass
+
+        try:
+            await conn.execute(
+                __import__("sqlalchemy", fromlist=["text"]).text(
+                    "ALTER TABLE listam_sessions ADD COLUMN user_agent TEXT"
+                )
+            )
+            logger.info("DB migration: added user_agent column to listam_sessions.")
+        except Exception:
             pass  # Column already exists — safe to ignore
+
+        try:
+            await conn.execute(
+                __import__("sqlalchemy", fromlist=["text"]).text(
+                    "ALTER TABLE seen_listings ADD COLUMN phone TEXT"
+                )
+            )
+            logger.info("DB migration: added phone column to seen_listings.")
+        except Exception:
+            pass
 
     # ── Auto-grant permanent IDs so they’re never locked out ──────────────────────
     from sqlalchemy import update
@@ -412,6 +446,7 @@ async def save_seen_listing(
     link:       str,
     image_url:  str,
     timestamp:  str,
+    phone:      str = "",
 ) -> None:
     """Record that a listing was delivered to a user (idempotent — ignores duplicates)."""
     try:
@@ -425,6 +460,7 @@ async def save_seen_listing(
                     link=link,
                     image_url=image_url,
                     timestamp_str=timestamp,
+                    phone=phone,
                 ))
     except Exception:
         pass
@@ -448,6 +484,7 @@ async def save_seen_listings_batch(chat_id: int, items: list) -> None:
                     link=item.link,
                     image_url=item.image_url,
                     timestamp_str=item.timestamp,
+                    phone=getattr(item, "phone", ""),
                 ).on_conflict_do_nothing()
                 await session.execute(stmt)
 
@@ -613,3 +650,59 @@ async def get_seen_listing(chat_id: int, listing_id: str) -> "SeenListing | None
         )
         return result.scalar_one_or_none()
 
+
+# ── List.am Session management ────────────────────────────────────────────────
+
+async def save_listam_session(
+    chat_id:      int,
+    cookies_json: str,
+    user_agent:   str,
+    ttl_hours:    int = 24,
+) -> None:
+    """
+    Persist authenticated List.am session cookies for a user.
+    Overwrites any existing session row for this user.
+    """
+    expires_at = datetime.now(timezone.utc) + timedelta(hours=ttl_hours)
+    async with get_session() as session:
+        async with session.begin():
+            existing = await session.get(ListamSession, chat_id)
+            if existing:
+                existing.cookies_json = cookies_json
+                existing.user_agent   = user_agent
+                existing.created_at   = datetime.now(timezone.utc)
+                existing.expires_at   = expires_at
+            else:
+                session.add(ListamSession(
+                    chat_id      = chat_id,
+                    cookies_json = cookies_json,
+                    user_agent   = user_agent,
+                    expires_at   = expires_at,
+                ))
+    logger.debug("[DB] Saved List.am session for user %d (TTL=%dh).", chat_id, ttl_hours)
+
+
+async def get_listam_session(chat_id: int) -> ListamSession | None:
+    """
+    Return a non-expired ListamSession row for the user, or None if absent/expired.
+    """
+    async with get_session() as session:
+        row = await session.get(ListamSession, chat_id)
+        if row is None:
+            return None
+        now = datetime.now(timezone.utc)
+        row_expires = row.expires_at.replace(tzinfo=timezone.utc) if row.expires_at.tzinfo is None else row.expires_at
+        if now >= row_expires:
+            logger.debug("[DB] List.am session for user %d has expired.", chat_id)
+            return None
+        return row
+
+
+async def delete_listam_session(chat_id: int) -> None:
+    """Remove the stored List.am session for a user (forces re-login)."""
+    async with get_session() as session:
+        async with session.begin():
+            row = await session.get(ListamSession, chat_id)
+            if row:
+                await session.delete(row)
+    logger.debug("[DB] Deleted List.am session for user %d.", chat_id)

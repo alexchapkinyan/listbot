@@ -18,6 +18,7 @@ Category URL map (www.list.am/category/<code>):
 """
 
 import asyncio
+import json
 import logging
 import random
 import time
@@ -28,6 +29,9 @@ from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.filters import Command, CommandObject
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import (
     Message,
     CallbackQuery,
@@ -41,7 +45,9 @@ from aiogram.dispatcher.middlewares.base import BaseMiddleware
 
 import config
 import database
-from scraper import scrape_listings, scrape_item_details, is_timestamp_recent
+import auth as listam_auth
+from auth import is_session_valid
+from scraper import scrape_listings, scrape_item_details, scrape_item_details_with_auth, is_timestamp_recent
 from pdf_brochure import generate_brochure_pdf
 
 logger = logging.getLogger(__name__)
@@ -52,7 +58,15 @@ bot = Bot(
     token=config.TELEGRAM_BOT_TOKEN,
     default=DefaultBotProperties(parse_mode=ParseMode.HTML),
 )
-dp = Dispatcher()
+dp = Dispatcher(storage=MemoryStorage())
+
+
+# ── FSM States ────────────────────────────────────────────────────────────────
+
+class LoginStates(StatesGroup):
+    waiting_phone    = State()
+    waiting_password = State()
+    waiting_captcha  = State()
 
 
 # ── Access-control middleware ─────────────────────────────────────────────────
@@ -204,7 +218,7 @@ async def seed_initial_listings(chat_id: int, url: str) -> None:
     trigger an alert.
     """
     try:
-        items = await scrape_listings(url)
+        items = await scrape_listings(url, user_id=chat_id)
         # Use batch write to avoid SQLite commit locks and speed up seeding
         await database.save_seen_listings_batch(chat_id, items)
         logger.info("[Seed] Silently seeded %d listings for user %d.", len(items), chat_id)
@@ -262,7 +276,7 @@ async def send_listing_alert(chat_id: int, item) -> bool:
 # ── Commands — open to all users ──────────────────────────────────────────────
 
 @dp.message(Command("start"))
-async def cmd_start(message: Message, command: CommandObject) -> None:
+async def cmd_start(message: Message, command: CommandObject, state: FSMContext) -> None:
     """
     /start entry-point. Two flows:
       A) No argument — if already allowed, show category menu. Otherwise, Access Denied.
@@ -329,6 +343,409 @@ async def cmd_start(message: Message, command: CommandObject) -> None:
         reply_markup=_build_property_keyboard(),
     )
     logger.info("User %d (%s) started the bot (token=%r).", user.id, user.username, token_arg or None)
+
+    # ── Check List.am session — prompt login if missing ───────────────────────
+    session_row = await database.get_listam_session(user.id)
+    if not session_row:
+        await message.answer(
+            "🔐 <b>List.am մուտք</b>\n\n"
+            "Հեռախոսահամարը ստանալու համար անհրաժեշտ է մուտք գործել List.am-ի Ձեր հաշիվ։\n\n"
+            "📱 Խնդրում ենք մուտքագրել Ձեր <b>List.am-ի հեռախոսահամարը</b>\n"
+            "<i>(Օրինակ՝ +37491234567)</i>"
+        )
+        await state.set_state(LoginStates.waiting_phone)
+
+
+# ── List.am Login FSM ─────────────────────────────────────────────────────────
+
+@dp.message(LoginStates.waiting_phone)
+async def process_login_phone(message: Message, state: FSMContext) -> None:
+    """Receive the user's List.am phone number and ask for password."""
+    phone = (message.text or "").strip()
+    if not phone:
+        await message.answer("⚠️ Խնդրում ենք մուտքագրել վավեր հեռախոսահամար։")
+        return
+    await state.update_data(listam_phone=phone)
+    await message.answer(
+        "🔑 Շնորհակալություն։\n\n"
+        "Հիմա մուտքագրեք Ձեր <b>List.am-ի գաղտնաբառը</b>\n"
+        "<i>Հաղորդագրությունը կկործանվի ուղարկելուց հետո։</i>",
+    )
+    await state.set_state(LoginStates.waiting_password)
+
+
+@dp.message(LoginStates.waiting_password)
+async def process_login_password(message: Message, state: FSMContext) -> None:
+    """Receive password, attempt login, cache cookies if successful."""
+    user = message.from_user
+    if not user:
+        return
+
+    password = (message.text or "").strip()
+    # Delete the password message immediately for security
+    try:
+        await message.delete()
+    except Exception:
+        pass
+
+    if not password:
+        await message.answer("⚠️ Խնդրում ենք մուտքագրել վավեր գաղտնաբառ։")
+        return
+
+    fsm_data  = await state.get_data()
+    phone     = fsm_data.get("listam_phone", "")
+
+    import random
+    proxy = random.choice(config.PROXY_LIST) if config.PROXY_LIST else None
+
+    wait_msg = await message.answer("⏳ <b>Մտնում ենք List.am...</b> Խնդրում ենք սպասել։")
+
+    result = None
+    for attempt in range(3):
+        try:
+            result = await listam_auth.login_to_listam(phone, password, proxy=proxy)
+        except Exception as exc:
+            logger.error("[Auth] login_to_listam raised for user %d: %s", user.id, exc)
+            result = None
+
+        if not result:
+            break
+
+        if result.get("status") == "captcha":
+            captcha_url  = result.get("captcha_url")
+            captcha_path = result.get("captcha_file_path") or ""
+
+            # Pre-check: URL must contain captcha/img pattern
+            is_url_valid = captcha_url and any(x in captcha_url.lower() for x in ["captcha", "/img/"])
+
+            if not is_url_valid:
+                logger.warning(
+                    "[Bot] Attempt %d: Invalid captcha URL (%r). Discarding and retrying.",
+                    attempt + 1, captcha_url
+                )
+                if captcha_path:
+                    try:
+                        import os as _os
+                        if _os.path.exists(captcha_path):
+                            _os.remove(captcha_path)
+                    except Exception:
+                        pass
+                # Small pause then retry with a fresh session
+                await asyncio.sleep(2.0)
+                continue
+
+            # Captcha URL looks valid — proceed
+            break
+        else:
+            # Successful login or absolute failure, proceed
+            break
+
+
+    try:
+        await wait_msg.delete()
+    except Exception:
+        pass
+
+    if not result:
+        await message.answer(
+            "❌ <b>Մուտքը ձախողվեց։</b>\n\n"
+            "Հեռախոսահամարը կամ գաղտնաբառը սխալ է, կամ List.am-ը արգելափակել է հարցումը։\n\n"
+            "Փորձեք կրկին — մուտքագրեք Ձեր <b>List.am-ի հեռախոսահամարը</b>."
+        )
+        await state.set_state(LoginStates.waiting_phone)
+        return
+
+    # ── Captcha required ─────────────────────────────────────────────────────
+    if result.get("status") == "captcha":
+        captcha_url     = result["captcha_url"]
+        captcha_headers = result["captcha_headers"]
+        auth_state_data = result["state_data"]
+
+        captcha_bytes = result.get("captcha_bytes")
+        if not captcha_bytes and result.get("captcha_file_path"):
+            try:
+                with open(result["captcha_file_path"], "rb") as _cf:
+                    captcha_bytes = _cf.read()
+            except Exception as _f_exc:
+                logger.warning("[Auth] Failed to read pre-downloaded captcha file: %s", _f_exc)
+
+        if not captcha_bytes:
+            import aiohttp as _aiohttp
+            try:
+                async with _aiohttp.ClientSession(headers=captcha_headers) as _sess:
+                    async with _sess.get(captcha_url, timeout=_aiohttp.ClientTimeout(total=10)) as _r:
+                        if _r.status == 200:
+                            captcha_bytes = await _r.read()
+            except Exception as _cap_exc:
+                logger.warning("[Auth] Fallback captcha image download failed: %s", _cap_exc)
+
+        if captcha_bytes:
+            await bot.send_photo(
+                chat_id=user.id,
+                photo=BufferedInputFile(captcha_bytes, filename="captcha.png"),
+                caption=(
+                    "\U0001f512 <b>Captcha հաստատում պահանջվում է</b>\n\n"
+                    "Խնդրում ենք մուտքագրել նկարի կոդը ստորև՝ լոգինը ավարտելու համար:"
+                ),
+            )
+        else:
+            await message.answer(
+                "\U0001f512 Captcha-ի նկարը բեռնել չհաջողվեց։\n"
+                "Խնդրում ենք կրկին փորձել /login հրամանով:"
+            )
+            await state.set_state(LoginStates.waiting_phone)
+            return
+
+        await state.update_data(
+            listam_phone=phone,
+            listam_password=password,
+            listam_proxy=proxy,
+            captcha_state_data=auth_state_data,
+        )
+        await state.set_state(LoginStates.waiting_captcha)
+        return
+
+    # ── Successful login ─────────────────────────────────────────────────────
+    cookies_json = json.dumps(result["cookies"])
+    user_agent   = result.get("user_agent", "")
+    await database.save_listam_session(user.id, cookies_json, user_agent, ttl_hours=24)
+    await state.clear()
+
+    account_name = result.get("account_name", "List.am Օգտատեր")
+    await message.answer(
+        f"✅ <b>List.am-ի մուտքը հաջողվեց!</b>\n"
+        f"👤 <b>Ակաունտ՝</b> {account_name}\n\n"
+        f"Հեռախոսահամարները կհայտնվեն PDF-ներում ինքնաբերաբար։"
+    )
+    logger.info("[Auth] User %d successfully logged in to List.am as %s.", user.id, account_name)
+
+
+# ── Captcha reply handler ─────────────────────────────────────────────────────
+
+@dp.message(LoginStates.waiting_captcha)
+async def process_captcha_reply(message: Message, state: FSMContext) -> None:
+    """Handle the user's captcha code input and complete the login."""
+    user = message.from_user
+    if not user:
+        return
+
+    captcha_code = (message.text or "").strip()
+    if not captcha_code:
+        await message.answer("⚠️ Խնդրում ենք մուտքագրել captcha-ի կոդը:")
+        return
+
+    fsm_data        = await state.get_data()
+    phone           = fsm_data.get("listam_phone", "")
+    password        = fsm_data.get("listam_password", "")
+    proxy           = fsm_data.get("listam_proxy", None)
+    captcha_sdata   = fsm_data.get("captcha_state_data", {})
+
+    wait_msg = await message.answer("⏳ <b>Հաստատում ենք captcha-ն...</b> Խնդրում ենք սպասել։")
+
+    result = None
+    try:
+        result = await listam_auth.login_to_listam(
+            phone, password,
+            proxy=proxy,
+            captcha_code=captcha_code,
+            state_data=captcha_sdata,
+        )
+    except Exception as exc:
+        logger.error("[Auth] Captcha login_to_listam raised for user %d: %s", user.id, exc)
+        result = None
+
+    # If the result is another captcha, validate the URL before attempting to display it
+    if result and result.get("status") == "captcha":
+        captcha_url  = result.get("captcha_url")
+        captcha_path = result.get("captcha_file_path") or ""
+        is_url_valid = captcha_url and any(x in captcha_url.lower() for x in ["captcha", "/img/"])
+        if not is_url_valid:
+            logger.warning("[Bot] Captcha resubmission returned invalid URL (%r). Asking user to restart.", captcha_url)
+            if captcha_path:
+                try:
+                    import os as _os
+                    if _os.path.exists(captcha_path):
+                        _os.remove(captcha_path)
+                except Exception:
+                    pass
+            result = None  # Treat as failure, ask user to /login again
+
+
+    try:
+        await wait_msg.delete()
+    except Exception:
+        pass
+
+    if not result:
+        await message.answer(
+            "❌ <b>Captcha-ի հաստատումը ձախողվեց։</b>\n\n"
+            "Կոդը սխալ էր կամ ժամկետը լրացել է։\n"
+            "Փորձեք կրկին — մուտքագրեք Ձեր <b>List.am-ի հեռախոսահամարը</b>."
+        )
+        await state.set_state(LoginStates.waiting_phone)
+        return
+
+    # Another captcha round
+    if result.get("status") == "captcha":
+        captcha_url     = result["captcha_url"]
+        captcha_headers = result["captcha_headers"]
+        auth_state_data = result["state_data"]
+
+        captcha_bytes = result.get("captcha_bytes")
+        if not captcha_bytes and result.get("captcha_file_path"):
+            try:
+                with open(result["captcha_file_path"], "rb") as _cf:
+                    captcha_bytes = _cf.read()
+            except Exception as _f_exc:
+                logger.warning("[Auth] Failed to read pre-downloaded captcha file: %s", _f_exc)
+
+        if not captcha_bytes:
+            import aiohttp as _aiohttp
+            try:
+                async with _aiohttp.ClientSession(headers=captcha_headers) as _sess:
+                    async with _sess.get(captcha_url, timeout=_aiohttp.ClientTimeout(total=10)) as _r:
+                        if _r.status == 200:
+                            captcha_bytes = await _r.read()
+            except Exception as _cap_exc:
+                logger.warning("[Auth] Fallback captcha re-download failed: %s", _cap_exc)
+
+        if captcha_bytes:
+            await bot.send_photo(
+                chat_id=user.id,
+                photo=BufferedInputFile(captcha_bytes, filename="captcha.png"),
+                caption=(
+                    "\U0001f512 <b>Captcha հաստատում պահանջվում է (կրկնվեց)</b>\n\n"
+                    "Խնդրում ենք մուտքագրել նկարի կոդը ստորև:"
+                ),
+            )
+        else:
+            await message.answer(
+                "\U0001f512 Captcha-ի նկարը բեռնել չհաջողվեց։\n"
+                "Փորձեք կրկին /login հրամանով:"
+            )
+            await state.set_state(LoginStates.waiting_phone)
+            return
+
+        await state.update_data(
+            listam_phone=phone,
+            listam_password=password,
+            listam_proxy=proxy,
+            captcha_state_data=auth_state_data,
+        )
+        await state.set_state(LoginStates.waiting_captcha)
+        return
+
+    # Success
+    cookies_json = json.dumps(result["cookies"])
+    user_agent   = result.get("user_agent", "")
+    await database.save_listam_session(user.id, cookies_json, user_agent, ttl_hours=24)
+    await state.clear()
+
+    account_name = result.get("account_name", "List.am Օգտատեր")
+    await message.answer(
+        f"✅ <b>List.am-ի մուտքը հաջողվեց!</b>\n"
+        f"👤 <b>Ակաունտ՝</b> {account_name}\n\n"
+        f"Հեռախոսահամարները կհայտնվեն PDF-ներում ինքնաբերաբար։"
+    )
+    logger.info("[Auth] User %d completed captcha login to List.am as %s.", user.id, account_name)
+
+
+# ── /logout command ──────────────────────────────────────────────────────────
+
+@dp.message(Command("logout"))
+async def cmd_logout(message: Message, state: FSMContext) -> None:
+    """Clear the user's cached List.am session."""
+    if not message.from_user:
+        return
+    await state.clear()
+    await database.delete_listam_session(message.from_user.id)
+    await message.answer(
+        "🔓 <b>List.am-ի սեսիան մաքրվել է։</b>\n\n"
+        "Հաջորդ PDF-ի ստեղծման ժամանակ կպահանջվի նոր մուտք։\n"
+        "Ուղարկեք /start՝ կրկին մուտք գործելու համար։"
+    )
+    logger.info("[Auth] User %d logged out of List.am.", message.from_user.id)
+
+
+# ── Guided Login Flow ─────────────────────────────────────────────────────────
+
+@dp.message(Command("login_guide"))
+async def cmd_login_guide(message: Message) -> None:
+    """Prompt user to start a secure guided login session."""
+    keyboard = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="🔑 Բացել մուտքի պատուհանը (Open Login Window)",
+                    callback_data="start_guided_login"
+                )
+            ]
+        ]
+    )
+    await message.answer(
+        "🔐 <b>Անվտանգ մուտք List.am (Guided Login)</b>\n\n"
+        "Սեղմեք ստորև նշված կոճակը՝ անվտանգ մուտքի պատուհան բացելու համար։\n\n"
+        "Մուտք գործելուց հետո համակարգը ավտոմատ կերպով կպահպանի Ձեր սեսիան և կսկսի աշխատել։\n"
+        "<b>Դուք կարիք չունեք Ձեր գաղտնաբառը կիսելու բոտի հետ։</b>",
+        reply_markup=keyboard
+    )
+
+
+@dp.callback_query(F.data == "start_guided_login")
+async def cb_start_guided_login(callback: CallbackQuery) -> None:
+    user = callback.from_user
+    if not user:
+        return
+
+    await callback.message.edit_text(
+        "⏳ <b>Մուտքի պատուհանը բացվում է...</b>\n\n"
+        "Խնդրում ենք կատարել մուտքը բացված բրաուզերի պատուհանում։"
+    )
+    await callback.answer()
+
+    # Callback when login is successful (redirect to /my detected)
+    async def on_success(cookies: list):
+        cookies_json = json.dumps(cookies)
+        # Use a default realistic user-agent
+        ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+        await database.save_listam_session(user.id, cookies_json, ua, ttl_hours=24)
+        
+        # Verify account details
+        from scraper import get_account_info
+        account_name = await get_account_info(cookies) or "List.am Օգտատեր"
+        
+        await safe_send_message(
+            chat_id=user.id,
+            text=(
+                f"✅ <b>List.am-ի մուտքը հաջողվեց!</b>\n"
+                f"Մուտք եք գործել որպես: <b>{account_name}</b>"
+            )
+        )
+        logger.info("[PW-Guide] User %d completed guided login successfully as %s.", user.id, account_name)
+
+
+    # Callback when it times out or fails
+    async def on_timeout():
+        await safe_send_message(
+            chat_id=user.id,
+            text=(
+                "❌ <b>Մուտքի ժամանակը լրացավ կամ ձախողվեց։</b>\n\n"
+                "Խնդրում ենք փորձել կրկին /login_guide հրամանով:"
+            )
+        )
+        logger.warning("[PW-Guide] Guided login failed or timed out for user %d.", user.id)
+
+    # Launch guided login in a background task
+    proxy = random.choice(config.PROXY_LIST) if config.PROXY_LIST else None
+    asyncio.create_task(
+        listam_auth.launch_guided_login(
+            on_success=on_success,
+            on_timeout=on_timeout,
+            proxy=proxy,
+            timeout_seconds=300
+        )
+    )
+
 
 
 # ── Category selection — Step 1: property type ────────────────────────────────
@@ -515,8 +932,8 @@ async def cb_pdf_client(callback: CallbackQuery) -> None:
     listing_id = callback.data.removeprefix("pdf_client_")
     msg = callback.message
 
-    # Extract title/price/timestamp from the original message text if possible
-    title = price = timestamp = "N/A"
+    # Extract title/price/timestamp/phone from the original message text if possible
+    title = price = timestamp = phone = "N/A"
     if msg and msg.text:
         for line in msg.text.splitlines():
             if "Վերնագիր:" in line:
@@ -525,20 +942,42 @@ async def cb_pdf_client(callback: CallbackQuery) -> None:
                 price = line.split(":", 1)[-1].strip()
             elif "Տեղադրված:" in line:
                 timestamp = line.split(":", 1)[-1].strip()
+            elif "Հեռ.:" in line:
+                phone = line.split(":", 1)[-1].strip()
 
+    seen_item = await database.get_seen_listing(callback.from_user.id, listing_id)
+    scraped_data = {}
+    if seen_item:
+        scraped_data = {
+            "title": seen_item.title,
+            "price": seen_item.price,
+            "link": seen_item.link,
+            "image_url": seen_item.image_url,
+            "timestamp": seen_item.timestamp_str,
+            "phone": seen_item.phone or "",
+        }
+
+    status_msg = await bot.send_message(
+        chat_id=callback.from_user.id,
+        text="⏳ Պատրաստվում է PDF..."
+    )
     try:
-        pdf_bytes, area_sqm, full_address, owner_name = await generate_brochure_pdf(
+        pdf_bytes, area_sqm, phone_out, full_address, owner_name = await generate_brochure_pdf(
             listing_id=listing_id,
             title=title,
             price=price,
             timestamp=timestamp,
+            phone=phone if phone != "N/A" else "",
             is_agent_version=False,
+            user_id=callback.from_user.id,
+            scraped_data=scraped_data,
         )
+        phone = phone_out or phone
         filename = _generate_pdf_filename(full_address, area_sqm, title, "Հաճախորդ")
         await bot.send_document(
             chat_id=callback.from_user.id,
             document=BufferedInputFile(pdf_bytes, filename=filename),
-            caption=f"📄 <b>PDF Brochure</b> — {title}\n<i>Հաճախորդի տարբերակ (white-label)</i>",
+            caption=f"📄 <b>PDF Brochure</b> — {title}\n📞 <b>Հեռախոս:</b> {phone or 'N/A'}\n<i>Հաճախորդի տարբերակ (white-label)</i>",
         )
     except Exception as exc:
         logger.error("[PDF] Client brochure error for %s: %s", listing_id, exc)
@@ -546,6 +985,11 @@ async def cb_pdf_client(callback: CallbackQuery) -> None:
             callback.from_user.id,
             f"❌ PDF-ի ստեղծումը ձախողվեց։ Խնդրում ենք կրկին փորձել։\n<code>{exc}</code>",
         )
+    finally:
+        try:
+            await bot.delete_message(chat_id=callback.from_user.id, message_id=status_msg.message_id)
+        except Exception:
+            pass
 
 
 @dp.callback_query(F.data.startswith("pdf_agent_"))
@@ -555,7 +999,7 @@ async def cb_pdf_agent(callback: CallbackQuery) -> None:
     listing_id = callback.data.removeprefix("pdf_agent_")
     msg = callback.message
 
-    title = price = timestamp = "N/A"
+    title = price = timestamp = phone = "N/A"
     if msg and msg.text:
         for line in msg.text.splitlines():
             if "Վերնագիր:" in line:
@@ -564,20 +1008,42 @@ async def cb_pdf_agent(callback: CallbackQuery) -> None:
                 price = line.split(":", 1)[-1].strip()
             elif "Տեղադրված:" in line:
                 timestamp = line.split(":", 1)[-1].strip()
+            elif "Հեռ.:" in line:
+                phone = line.split(":", 1)[-1].strip()
 
+    seen_item = await database.get_seen_listing(callback.from_user.id, listing_id)
+    scraped_data = {}
+    if seen_item:
+        scraped_data = {
+            "title": seen_item.title,
+            "price": seen_item.price,
+            "link": seen_item.link,
+            "image_url": seen_item.image_url,
+            "timestamp": seen_item.timestamp_str,
+            "phone": seen_item.phone or "",
+        }
+
+    status_msg = await bot.send_message(
+        chat_id=callback.from_user.id,
+        text="⏳ Պատրաստվում է PDF..."
+    )
     try:
-        pdf_bytes, area_sqm, full_address, owner_name = await generate_brochure_pdf(
+        pdf_bytes, area_sqm, phone_out, full_address, owner_name = await generate_brochure_pdf(
             listing_id=listing_id,
             title=title,
             price=price,
             timestamp=timestamp,
+            phone=phone if phone != "N/A" else "",
             is_agent_version=True,
+            user_id=callback.from_user.id,
+            scraped_data=scraped_data,
         )
+        phone = phone_out or phone
         filename = _generate_pdf_filename(full_address, area_sqm, title, "Գործակալ")
         await bot.send_document(
             chat_id=callback.from_user.id,
             document=BufferedInputFile(pdf_bytes, filename=filename),
-            caption=f"📋 <b>PDF Brochure</b> — {title}\n<i>Գործակալի տարբերակ (մանրամասն)</i>",
+            caption=f"📋 <b>PDF Brochure</b> — {title}\n📞 <b>Հեռախոս:</b> {phone or 'N/A'}\n<i>Գործակալի տարբերակ (մանրամասն)</i>",
         )
     except Exception as exc:
         logger.error("[PDF] Agent brochure error for %s: %s", listing_id, exc)
@@ -585,6 +1051,11 @@ async def cb_pdf_agent(callback: CallbackQuery) -> None:
             callback.from_user.id,
             f"❌ PDF-ի ստեղծումը ձախողվեց։ Խնդրում ենք կրկին փորձել։\n<code>{exc}</code>",
         )
+    finally:
+        try:
+            await bot.delete_message(chat_id=callback.from_user.id, message_id=status_msg.message_id)
+        except Exception:
+            pass
 
 
 @dp.message(Command("status"))
@@ -603,13 +1074,25 @@ async def cmd_status(message: Message) -> None:
         if stats.get("latest") else "Not yet"
     )
 
+    # Check database session status
+    session_row = await database.get_listam_session(message.from_user.id)
+    session_status = "❌ Սեսիան հնացել է / բացակայում է"
+    if session_row:
+        try:
+            cookies = json.loads(session_row.cookies_json)
+            if is_session_valid(cookies):
+                session_status = "✅ Սեսիան ակտիվ է"
+        except Exception:
+            pass
+
     await message.answer(
         "📊 <b>Your Monitoring Status</b>\n\n"
         f"⏱ <b>Bot uptime:</b> {_uptime_str()}\n"
         f"🎯 <b>Monitoring:</b> <a href=\"{db_user.target_url}\">{db_user.target_url}</a>\n"
         f"🗄 <b>Listings seen:</b> {stats['total']}\n"
         f"🕐 <b>Last alert sent:</b> {latest_str}\n"
-        f"🟢 <b>Active:</b> {'Yes' if db_user.is_active else 'No — send /start to resume'}"
+        f"🟢 <b>Active:</b> {'Yes' if db_user.is_active else 'No — send /start to resume'}\n"
+        f"🔑 <b>List.am Session:</b> {session_status}"
     )
 
 
@@ -823,16 +1306,76 @@ async def scrape_loop() -> None:
 
                 for url, watching_users in url_to_users.items():
                     try:
-                        items = await scrape_listings(url)
+                        # Borrow session from the first watcher — if they have a valid
+                        # cookie set we skip FlareSolverr entirely (direct curl_cffi path)
+                        borrow_user_id = watching_users[0].chat_id if watching_users else None
+                        items = await scrape_listings(url, user_id=borrow_user_id)
                         logger.info("[Loop] %d listings scraped from %s", len(items), url)
                     except Exception as exc:
                         logger.error("[Loop] Scrape failed for %s: %s", url, exc)
                         items = []
 
+
                     # Deliver new listings to each watcher of this URL — in parallel.
                     # Each user's delivery runs concurrently; errors are isolated per-user.
                     async def _deliver_to_user(user) -> None:
                         try:
+                            # ── Session validity guard ──────────────────────────
+                            # Verify the user has a valid List.am + CF session
+                            # before we spend time scraping and delivering alerts.
+                            # An invalid session means login failed; skip this user
+                            # and let the /start re-auth flow recover them.
+                            try:
+                                import json as _json_sc
+                                _sess_sc = await database.get_listam_session(user.chat_id)
+                                if _sess_sc:
+                                    _cookies_sc = _json_sc.loads(_sess_sc.cookies_json)
+                                    if not is_session_valid(_cookies_sc):
+                                        logger.warning(
+                                            "[Loop] User %d session invalid (missing st/cf_clearance) "
+                                            "— deactivating monitoring and requesting re-auth.",
+                                            user.chat_id,
+                                        )
+                                        # Deactivate monitoring
+                                        await database.pause_user(user.chat_id)
+                                        # Delete invalid session
+                                        await database.delete_listam_session(user.chat_id)
+                                        # Notify user to log in again
+                                        try:
+                                            await bot.send_message(
+                                                chat_id=user.chat_id,
+                                                text=(
+                                                    "⚠️ <b>Ձեր List.am սեսիան սպառվել է կամ անվավեր է (st կամ cf_clearance բացակայում է)։</b>\n\n"
+                                                    "Մոնիտորինգը ժամանակավորապես կասեցվել է։ Խնդրում ենք կրկին մուտք գործել բոտ <code>/start</code> հրամանով՝ աշխատանքը վերականգնելու համար:"
+                                                )
+                                            )
+                                        except Exception as _notify_exc:
+                                            logger.warning("[Loop] Failed to notify user %d about invalid session: %s", user.chat_id, _notify_exc)
+                                        return
+                                else:
+                                    logger.info(
+                                        "[Loop] User %d has no stored session — deactivating monitoring and requesting re-auth.",
+                                        user.chat_id,
+                                    )
+                                    # Deactivate monitoring
+                                    await database.pause_user(user.chat_id)
+                                    try:
+                                        await bot.send_message(
+                                            chat_id=user.chat_id,
+                                            text=(
+                                                "⚠️ <b>Ձեր List.am սեսիան բացակայում է։</b>\n\n"
+                                                "Մոնիտորինգը կասեցվել է։ Խնդրում ենք մուտք գործել բոտ <code>/start</code> հրամանով:"
+                                            )
+                                        )
+                                    except Exception as _notify_exc:
+                                        logger.warning("[Loop] Failed to notify user %d about missing session: %s", user.chat_id, _notify_exc)
+                                    return
+                            except Exception as _sess_exc:
+                                logger.warning(
+                                    "[Loop] Could not load session for user %d: %s",
+                                    user.chat_id, _sess_exc,
+                                )
+
                             # Single batch query to filter all new listing IDs at once
                             listing_ids = [item.listing_id for item in items]
                             new_ids = await database.filter_new_listings(user.chat_id, listing_ids)
@@ -877,11 +1420,12 @@ async def scrape_loop() -> None:
                                         link=item.link,
                                         image_url=item.image_url,
                                         timestamp=item.timestamp,
+                                        phone=getattr(item, "phone", ""),
                                     )
                                     continue
 
                                 # Fetch the exact creation/update timestamp from the detail page
-                                item.timestamp, item.phone = await scrape_item_details(item.listing_id)
+                                item.timestamp, item.phone = await scrape_item_details_with_auth(item.listing_id, user.chat_id)
 
                                 # Always mark as seen so we never re-check this listing
                                 await database.save_seen_listing(
@@ -892,6 +1436,7 @@ async def scrape_loop() -> None:
                                     link=item.link,
                                     image_url=item.image_url,
                                     timestamp=item.timestamp,
+                                    phone=item.phone,
                                 )
 
                                 # Skip alert if the listing is older than 6 minutes

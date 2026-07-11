@@ -7,9 +7,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         curl \
         wget \
         gnupg \
+        fonts-dejavu-core \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
+
+# Pre-download DejaVuSans.ttf locally to prevent runtime downloads & subsetting delays
+RUN wget -q -O DejaVuSans.ttf https://github.com/dejavu-fonts/dejavu-fonts/raw/master/resources/ttf/DejaVuSans.ttf
 
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt

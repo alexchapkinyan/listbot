@@ -36,3 +36,4 @@ playwright/.local-browsers/
 *.swp
 *.swo
 .DS_Store
+playwright_cookies.json

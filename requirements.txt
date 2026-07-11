@@ -5,7 +5,9 @@ aiohttp==3.9.5               # aiogram transport
 # ── HTTP / Cloudflare bypass / Browsers ────────────────────────────────────────
 # curl_cffi: Chrome TLS impersonation (JA3/JA4/HTTP2) — bypasses CF for free
 curl_cffi==0.7.3
-playwright==1.44.0
+playwright>=1.48.0
+playwright-stealth==2.0.3
+undetected-chromedriver==3.5.5
 
 # ── HTML parsing ──────────────────────────────────────────────────────────────
 beautifulsoup4==4.12.3

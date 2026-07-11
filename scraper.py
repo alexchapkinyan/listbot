@@ -29,6 +29,17 @@ import config
 
 logger = logging.getLogger(__name__)
 
+if config.FLARESOLVERR_URL:
+    try:
+        from urllib.parse import urlparse
+        _fs_url = urlparse(config.FLARESOLVERR_URL)
+        _masked_url = f"{_fs_url.scheme}://{_fs_url.hostname}:{_fs_url.port}" if _fs_url.hostname else "***"
+        logger.debug("[Scraper] Startup config.FLARESOLVERR_URL is SET: %s", _masked_url)
+    except Exception:
+        logger.debug("[Scraper] Startup config.FLARESOLVERR_URL is SET: ***")
+else:
+    logger.debug("[Scraper] Startup config.FLARESOLVERR_URL is NOT SET")
+
 BASE_URL = "https://www.list.am"
 
 # ── Data model ────────────────────────────────────────────────────────────────
@@ -201,13 +212,36 @@ def _parse_html(html: str) -> list[ListingItem]:
 
 # ── Engine 1: FlareSolverr ────────────────────────────────────────────────────
 
-async def _scrape_flaresolverr(url: str, proxy: Optional[str]) -> tuple[int, str]:
+async def _scrape_flaresolverr(url: str, proxy: Optional[str], return_cookies: bool = False) -> tuple:
     """Route request through a FlareSolverr container to handle Turnstile JS."""
+    import os as _os
+    import json as _json
+
+    cookies_file = str(config.BASE_DIR / "playwright_cookies.json")
+    fs_cookies = []
+    if _os.path.exists(cookies_file):
+        try:
+            with open(cookies_file, "r") as f:
+                fs_cookies = _json.load(f)
+        except Exception as e:
+            logger.debug("[FlareSolverr] Failed to load local cookies: %s", e)
+
     payload = {
         "cmd": "request.get",
         "url": url,
         "maxTimeout": 60000,
     }
+    if fs_cookies:
+        payload["cookies"] = [
+            {
+                "name": c["name"],
+                "value": c["value"],
+                "domain": c.get("domain", ".list.am"),
+                "path": c.get("path", "/"),
+            }
+            for c in fs_cookies
+        ]
+
     if proxy:
         payload["proxy"] = {"url": proxy}
 
@@ -218,10 +252,15 @@ async def _scrape_flaresolverr(url: str, proxy: Optional[str]) -> tuple[int, str
                 solution = data.get("solution", {})
                 status_code = solution.get("status", 200)
                 html = solution.get("response", "")
+                cookies = solution.get("cookies", [])
+                if return_cookies:
+                    return status_code, html, cookies
                 return status_code, html
             else:
                 err_msg = data.get("message", "Unknown FlareSolverr error")
                 logger.error("[FlareSolverr] Failed request: %s", err_msg)
+                if return_cookies:
+                    return 500, "", []
                 return 500, ""
 
 
@@ -262,6 +301,29 @@ async def _scrape_playwright(url: str, proxy: Optional[str]) -> tuple[int, str]:
             timezone_id="Asia/Yerevan",
         )
         
+        # Load local cookies
+        import os as _os
+        import json as _json
+        cookies_file = str(config.BASE_DIR / "playwright_cookies.json")
+        if _os.path.exists(cookies_file):
+            try:
+                with open(cookies_file, "r") as f:
+                    local_cookies = _json.load(f)
+                    if local_cookies:
+                        pw_cookies = [
+                            {
+                                "name": c["name"],
+                                "value": c["value"],
+                                "domain": c.get("domain", ".list.am"),
+                                "path": c.get("path", "/"),
+                            }
+                            for c in local_cookies
+                        ]
+                        await context.add_cookies(pw_cookies)
+                        logger.debug("[Playwright] Injected %d cookies into context.", len(pw_cookies))
+            except Exception as e:
+                logger.debug("[Playwright] Failed to load local cookies: %s", e)
+
         # Inject standard stealth scripts
         await context.add_init_script("""
             Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
@@ -292,9 +354,26 @@ async def _scrape_playwright(url: str, proxy: Optional[str]) -> tuple[int, str]:
 
 async def _scrape_curl_cffi(url: str, proxy: Optional[str]) -> tuple[int, str]:
     """Direct HTTP request using Chrome TLS fingerprinted client."""
+    import os as _os
+    import json as _json
+
     proxies = {"http": proxy, "https": proxy} if proxy else None
     
+    cookies_file = str(config.BASE_DIR / "playwright_cookies.json")
+    fs_cookies = []
+    if _os.path.exists(cookies_file):
+        try:
+            with open(cookies_file, "r") as f:
+                fs_cookies = _json.load(f)
+        except Exception as e:
+            logger.debug("[curl_cffi] Failed to load local cookies: %s", e)
+
     async with AsyncSession(impersonate="chrome124") as session:
+        if fs_cookies:
+            cookie_dict = {c["name"]: c["value"] for c in fs_cookies}
+            session.cookies.update(cookie_dict)
+            logger.debug("[curl_cffi] Injected %d cookies into session.", len(cookie_dict))
+
         # Pre-warm homepage session cookies
         await session.get(BASE_URL, timeout=15, proxies=proxies)
         await asyncio.sleep(random.uniform(1.5, 3.0))
@@ -309,8 +388,53 @@ async def _scrape_curl_cffi(url: str, proxy: Optional[str]) -> tuple[int, str]:
 
 # ── Unified Scraping Coordinator ──────────────────────────────────────────────
 
-async def scrape_listings(url: str) -> list[ListingItem]:
+async def scrape_listings(url: str, user_id: int | None = None) -> list[ListingItem]:
     """Scrapes list.am with configured engines and returns parsed listings."""
+    # ── Check if we can bypass FlareSolverr using a saved user session ─────────
+    if user_id:
+        try:
+            import json as _json
+            import database as _db
+            from curl_cffi.requests import AsyncSession as CurlSession
+            
+            _sess = await _db.get_listam_session(user_id)
+            if _sess:
+                cookies = _json.loads(_sess.cookies_json)
+                names = {c.get("name", "") for c in cookies}
+                if ("u" in names or "st" in names) and "cf_clearance" in names:
+                    logger.info("[Scraper] Found valid session for user %d. Attempting direct bypass...", user_id)
+                    cookie_dict = {c["name"]: c["value"] for c in cookies}
+                    proxy = proxy_cycler.current()
+                    
+                    proxies = None
+                    if proxy:
+                        proxies = {"http": proxy, "https": proxy}
+                        
+                    async with CurlSession(impersonate="chrome124") as s:
+                        s.cookies.update(cookie_dict)
+                        resp = await asyncio.wait_for(
+                            s.get(
+                                url,
+                                timeout=15,
+                                headers={
+                                    "User-Agent": _sess.user_agent or "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+                                    "Referer": "https://www.list.am/",
+                                }
+                            ),
+                            timeout=18
+                        )
+                        if resp.status_code == 200 and not _is_blocked(resp.status_code, resp.text):
+                            items = _parse_html(resp.text)
+                            if items:
+                                logger.info("[Scraper] Direct bypass succeeded! Parsed %d listings.", len(items))
+                                return items
+                        logger.warning(
+                            "[Scraper] Direct bypass returned HTTP %d/blocked. Falling back to FlareSolverr/Playwright.",
+                            resp.status_code
+                        )
+        except Exception as bypass_exc:
+            logger.warning("[Scraper] Direct bypass check failed: %s. Falling back.", bypass_exc)
+
     backoff = config.CF_BACKOFF_BASE
     
     for attempt in range(1, config.CF_MAX_RETRIES + 1):
@@ -330,6 +454,7 @@ async def scrape_listings(url: str) -> list[ListingItem]:
             else:
                 logger.info("[Scraper] Using Playwright Stealth Browser Engine")
                 status, html = await _scrape_playwright(url, proxy)
+
                 
             if _is_blocked(status, html):
                 logger.warning(
@@ -559,6 +684,9 @@ async def scrape_item_details(listing_id: str) -> tuple[str, str]:
                 asyncio.wait_for(s.get(url, timeout=10), timeout=12),
                 _fetch_phone_for_listing(listing_id, s),
             )
+            
+            logger.debug("[Scraper] Fast path page_resp status_code: %s, len(page_resp.text): %s", page_resp.status_code, len(page_resp.text or ""))
+            logger.debug("[Scraper] Fast path phone returned, is empty? %s", bool(not phone))
 
             if page_resp.status_code == 200 and len(page_resp.text or "") > 500:
                 ts = _extract_timestamp_from_html(page_resp.text)
@@ -575,14 +703,34 @@ async def scrape_item_details(listing_id: str) -> tuple[str, str]:
     phone     = ""
     try:
         proxy = proxy_cycler.current()
+        _masked_proxy = None
+        if proxy:
+            from urllib.parse import urlparse
+            try:
+                _p_url = urlparse(proxy)
+                _masked_proxy = f"{_p_url.scheme}://{_p_url.hostname}:{_p_url.port}" if _p_url.hostname else "***"
+            except Exception:
+                _masked_proxy = "***"
+        logger.debug("[Scraper] Slow path starting method: %s, proxy: %s", "flaresolverr" if config.FLARESOLVERR_URL else "playwright", _masked_proxy)
+        
         if config.FLARESOLVERR_URL:
             status, html = await _scrape_flaresolverr(url, proxy)
         else:
             status, html = await _scrape_playwright(url, proxy)
+            
+        logger.debug("[Scraper] Slow path method returned status: %s, len(html): %s", status, len(html or ""))
 
         if status in (200, 201) and html:
             timestamp = _extract_timestamp_from_html(html)
-            phone     = _extract_phone_from_html(html)
+            try:
+                from curl_cffi.requests import AsyncSession as CurlSession
+                async with CurlSession(impersonate="chrome124") as s:
+                    if proxy:
+                        s.proxies = {"http": proxy, "https": proxy}
+                    phone = await _fetch_phone_for_listing(listing_id, s)
+                    logger.debug("[Scraper] Slow path phone fetch returned, is empty? %s", bool(not phone))
+            except Exception as phone_err:
+                logger.debug("[Scraper] Phone fetch failed for %s in slow path: %s", listing_id, phone_err)
             logger.debug(
                 "[Scraper] Details for %s via slow path: ts=%s phone=%s",
                 listing_id, timestamp, phone or "n/a"
@@ -593,8 +741,253 @@ async def scrape_item_details(listing_id: str) -> tuple[str, str]:
     return timestamp, phone
 
 
+async def scrape_item_details_with_auth(listing_id: str, user_id: int) -> tuple[str, str]:
+    """
+    Fetch timestamp + phone for an individual listing using the user's stored
+    List.am session cookies via Playwright.
+
+    This is the auth-aware version called from the main alert loop. It:
+      1. Gets the timestamp via the fast curl_cffi path (no auth needed).
+      2. Uses Playwright + stored cookies to click the phone reveal button
+         and extract the phone number reliably.
+
+    Falls back to the non-auth scrape_item_details() if no session exists.
+    """
+    import json as _json
+
+    # ── Step 1: Get timestamp via fast curl_cffi path ─────────────────────────
+    timestamp = "N/A"
+    phone = ""
+
+    url = f"https://www.list.am/item/{listing_id}"
+    try:
+        from curl_cffi.requests import AsyncSession as CurlSession
+        async with CurlSession(impersonate="chrome124") as s:
+            page_resp = await asyncio.wait_for(s.get(url, timeout=10), timeout=12)
+            if page_resp.status_code == 200 and len(page_resp.text or "") > 500:
+                timestamp = _extract_timestamp_from_html(page_resp.text)
+    except Exception as e:
+        logger.debug("[Scraper] Auth timestamp fetch failed for %s: %s", listing_id, e)
+
+    # ── Step 2: Load stored cookies for this user ─────────────────────────────
+    stored_cookies: list = []
+    stored_ua: str = (
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36"
+    )
+    has_session = False
+
+    if user_id:
+        try:
+            import database as _db
+            _sess = await _db.get_listam_session(user_id)
+            if _sess:
+                stored_cookies = _json.loads(_sess.cookies_json)
+                if _sess.user_agent:
+                    stored_ua = _sess.user_agent
+                has_session = True
+                logger.debug("[Scraper] Auth phone: loaded %d cookies for user %d", len(stored_cookies), user_id)
+        except Exception as ce:
+            logger.warning("[Scraper] Auth phone: could not load session for user %d: %s", user_id, ce)
+
+    if not has_session:
+        # No stored session — fall back to unauthenticated fast path for phone
+        logger.debug("[Scraper] No session for user %d, using unauthenticated phone fetch", user_id)
+        _, phone = await scrape_item_details(listing_id)
+        return timestamp, phone
+
+    # ── Step 3: Use Playwright with stored cookies to get phone ───────────────
+    pw_cookies = []
+    for c in stored_cookies:
+        pw_c = {
+            "name":   c.get("name", ""),
+            "value":  c.get("value", ""),
+            "domain": c.get("domain", ".list.am"),
+            "path":   c.get("path", "/"),
+        }
+        if "httpOnly" in c:
+            pw_c["httpOnly"] = c["httpOnly"]
+        if "secure" in c:
+            pw_c["secure"] = c["secure"]
+        pw_cookies.append(pw_c)
+
+    try:
+        from playwright.async_api import async_playwright
+
+        async with async_playwright() as p:
+            browser = await p.chromium.launch(
+                headless=True,
+                args=[
+                    "--no-sandbox",
+                    "--disable-setuid-sandbox",
+                    "--disable-dev-shm-usage",
+                    "--disable-blink-features=AutomationControlled",
+                ],
+            )
+            context = await browser.new_context(
+                user_agent=stored_ua,
+                viewport={"width": 1280, "height": 800},
+                locale="hy-AM",
+                timezone_id="Asia/Yerevan",
+            )
+            await context.add_init_script(
+                "Object.defineProperty(navigator,'webdriver',{get:()=>undefined});"
+                "window.chrome={runtime:{}};"
+            )
+            if pw_cookies:
+                await context.add_cookies(pw_cookies)
+
+            page = await context.new_page()
+            try:
+                await page.goto(url, wait_until="domcontentloaded", timeout=35000)
+                await asyncio.sleep(2.0)
+
+                phone_selectors = [
+                    "a[href^='tel:']",
+                    "a.phone",
+                    ".phone-link",
+                    "a.callbtn",
+                    ".callbtn",
+                    ".phn a",
+                ]
+
+                # Check if phone already visible
+                phone_found = False
+                for sel in phone_selectors:
+                    try:
+                        el = await page.query_selector(sel)
+                        if el:
+                            href = await el.get_attribute("href") or ""
+                            txt  = (await el.inner_text()).strip()
+                            raw = href.replace("tel:", "").strip() if "tel:" in href else txt
+                            if raw and re.search(r"[\d\+]{7,}", raw):
+                                digits = re.sub(r"\D", "", raw)
+                                phone = _format_phone_digits(digits)
+                                phone_found = True
+                                break
+                    except Exception:
+                        pass
+
+                # Click call button if not found
+                if not phone_found:
+                    for btn_sel in ["a.phone", ".callbtn", "[class*='call']", "[class*='phone']"]:
+                        try:
+                            btn = await page.query_selector(btn_sel)
+                            if btn:
+                                await btn.scroll_into_view_if_needed()
+                                if await btn.is_visible():
+                                    await btn.click(force=True)
+                                    await asyncio.sleep(2.5)
+                                    break
+                        except Exception:
+                            pass
+
+                    for sel in phone_selectors + [".phone-number", ".phn"]:
+                        try:
+                            el = await page.query_selector(sel)
+                            if el:
+                                href = await el.get_attribute("href") or ""
+                                txt  = (await el.inner_text()).strip()
+                                raw = href.replace("tel:", "").strip() if "tel:" in href else txt
+                                if raw and re.search(r"[\d\+]{7,}", raw):
+                                    digits = re.sub(r"\D", "", raw)
+                                    phone = _format_phone_digits(digits)
+                                    phone_found = True
+                                    break
+                        except Exception:
+                            pass
+
+                # Fallback: scan page source for tel: links
+                if not phone_found:
+                    try:
+                        content = await page.content()
+                        tel_matches = re.findall(r'tel:([\d\+\-\(\)\s]{7,18})', content)
+                        if tel_matches:
+                            digits = re.sub(r"\D", "", tel_matches[0].strip())
+                            phone = _format_phone_digits(digits)
+                    except Exception:
+                        pass
+
+                logger.info(
+                    "[Scraper] Auth details for %s: ts=%s phone=%s",
+                    listing_id, timestamp, phone or "n/a"
+                )
+
+            except Exception as page_exc:
+                logger.error("[Scraper] Auth Playwright page error for %s: %s", listing_id, page_exc)
+            finally:
+                await context.close()
+                await browser.close()
+
+    except Exception as pw_exc:
+        logger.error("[Scraper] Auth Playwright launch failed for %s: %s", listing_id, pw_exc)
+
+    return timestamp, phone
+
+
+def _format_phone_digits(digits: str) -> str:
+    """Format raw digit string into a readable Armenian phone number."""
+    if digits.startswith("0") and len(digits) == 9:
+        return f"+374 {digits[1:3]} {digits[3:6]}-{digits[6:]}"
+    if digits.startswith("374") and len(digits) == 11:
+        return f"+{digits[:3]} {digits[3:5]} {digits[5:8]}-{digits[8:]}"
+    if digits.startswith("7") and len(digits) == 11:
+        return f"+{digits[:1]} {digits[1:4]} {digits[4:7]}-{digits[7:]}"
+    return digits
+
+
 # Keep backward-compat alias so nothing else breaks
 async def scrape_item_timestamp(listing_id: str) -> str:
     """Deprecated: use scrape_item_details() instead."""
     ts, _ = await scrape_item_details(listing_id)
     return ts
+
+
+async def get_account_info(cookies: list) -> Optional[str]:
+    """
+    Perform a lightweight profile check to confirm the session is valid
+    and extract the user's name/email.
+    """
+    from curl_cffi.requests import AsyncSession as CurlSession
+    from bs4 import BeautifulSoup
+
+    cookie_dict = {c["name"]: c["value"] for c in cookies}
+    url = "https://www.list.am/my"
+    
+    try:
+        async with CurlSession(impersonate="chrome124") as s:
+            s.cookies.update(cookie_dict)
+            resp = await asyncio.wait_for(
+                s.get(
+                    url,
+                    timeout=10,
+                    headers={
+                        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+                    }
+                ),
+                timeout=12
+            )
+            if resp.status_code == 200:
+                html = resp.text
+                # If we're redirected or get login indicators, the session is not valid
+                if 'id="login-form"' in html or 'phone_number_or_email' in html or 'type="password"' in html:
+                    return None
+                
+                soup = BeautifulSoup(html, "html.parser")
+                username_el = soup.select_one(".username, .user-name, #ma a")
+                if username_el:
+                    txt = username_el.get_text(strip=True)
+                    if txt and len(txt) < 40 and not any(x in txt.lower() for x in ["my profile", "իմ էջը", "мой профиль", "my page", "login", "մուտք", "вход"]):
+                        return txt
+                
+                my_link = soup.find("a", href=lambda h: h and ("/my" in h or "/my/" in h))
+                if my_link:
+                    txt = my_link.get_text(strip=True)
+                    if txt and len(txt) < 40 and not any(x in txt.lower() for x in ["my profile", "իմ էջը", "мой профиль", "my page", "login", "մուտք", "вход"]):
+                        return txt
+                        
+                return "List.am Օգտատեր"
+    except Exception as e:
+        logger.warning("[Scraper] get_account_info failed: %s", e)
+    return None
+
