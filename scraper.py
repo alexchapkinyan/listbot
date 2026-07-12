@@ -27,6 +27,8 @@ from playwright.async_api import async_playwright, TimeoutError as PWTimeout
 
 import config
 
+import database as _db
+
 logger = logging.getLogger(__name__)
 
 if config.FLARESOLVERR_URL:
@@ -41,6 +43,78 @@ else:
     logger.debug("[Scraper] Startup config.FLARESOLVERR_URL is NOT SET")
 
 BASE_URL = "https://www.list.am"
+
+# ── Session Health Protocol ──────────────────────────────────────────────────
+_SESSION_CORRUPTION_PATTERNS = [
+    "target closed",
+    "web view not found",
+    "protocol error",
+    "context was destroyed",
+    "browser has been closed",
+    "connection closed",
+    "navigation cancelled because the browser was disconnected",
+    "cannot access context",
+]
+
+def _is_session_corruption_error(exc: Exception) -> bool:
+    """Return True if a Playwright error indicates session corruption (expired/invalid creds)."""
+    exc_str = str(exc).lower()
+    return any(pattern in exc_str for pattern in _SESSION_CORRUPTION_PATTERNS)
+
+async def _handle_session_corruption(user_id: int) -> None:
+    """Log a Session Invalidation Event and delete all session data for the user."""
+    logger.warning(
+        "[Session Invalidation Event] User %d — Playwright session corrupted "
+        "(target closed / web view not found). Deleting session data.",
+        user_id,
+    )
+    await _db.delete_listam_session(user_id)
+    await _db.delete_user_storage_state(user_id)
+
+async def _safe_close_playwright(context, browser) -> None:
+    """Safely close a Playwright context and browser, swallowing exceptions."""
+    if context is not None:
+        try:
+            await context.close()
+        except Exception:
+            pass
+    if browser is not None:
+        try:
+            await browser.close()
+        except Exception:
+            pass
+
+
+# ── Consecutive FlareSolverr failure tracker (per user_id) ───────────────────
+_flaresolverr_failures: dict[int, int] = {}
+_flaresolverr_lock: asyncio.Lock = asyncio.Lock()
+
+async def flaresolverr_failures_for_user(user_id: int) -> int:
+    """Return the consecutive FlareSolverr failure count for a given user."""
+    async with _flaresolverr_lock:
+        return _flaresolverr_failures.get(user_id, 0)
+
+async def reset_flaresolverr_failures(user_id: int) -> None:
+    """Reset the consecutive failure counter for a user."""
+    async with _flaresolverr_lock:
+        _flaresolverr_failures[user_id] = 0
+
+async def _inc_flaresolverr_failures(user_id: int) -> int:
+    """Atomically increment and return the new failure count."""
+    async with _flaresolverr_lock:
+        _flaresolverr_failures[user_id] = _flaresolverr_failures.get(user_id, 0) + 1
+        return _flaresolverr_failures[user_id]
+
+async def _invalidate_user_session(user_id: int) -> None:
+    """Delete a user's List.am session data and deactivate their monitoring."""
+    try:
+        await _db.delete_listam_session(user_id)
+        await _db.delete_user_storage_state(user_id)
+        await _db.deactivate_user(user_id)
+        logger.warning("[Scraper] Invalidated session + deactivated user %d (FlareSolverr failures).", user_id)
+    except Exception as e:
+        logger.error("[Scraper] Failed to invalidate session for user %d: %s", user_id, e)
+
 
 # ── Data model ────────────────────────────────────────────────────────────────
 
@@ -212,19 +286,19 @@ def _parse_html(html: str) -> list[ListingItem]:
 
 # ── Engine 1: FlareSolverr ────────────────────────────────────────────────────
 
-async def _scrape_flaresolverr(url: str, proxy: Optional[str], return_cookies: bool = False) -> tuple:
+async def _scrape_flaresolverr(url: str, proxy: Optional[str], return_cookies: bool = False, user_id: int = 0) -> tuple:
     """Route request through a FlareSolverr container to handle Turnstile JS."""
-    import os as _os
-    import json as _json
-
-    cookies_file = str(config.BASE_DIR / "playwright_cookies.json")
-    fs_cookies = []
-    if _os.path.exists(cookies_file):
+    # Load per-user cookies from database instead of shared file
+    fs_cookies: list = []
+    if user_id:
         try:
-            with open(cookies_file, "r") as f:
-                fs_cookies = _json.load(f)
+            sess = await _db.get_listam_session(user_id)
+            if sess:
+                import json as _json
+                fs_cookies = _json.loads(sess.cookies_json)
+                logger.debug("[FlareSolverr] Loaded %d cookies from DB for user %d.", len(fs_cookies), user_id)
         except Exception as e:
-            logger.debug("[FlareSolverr] Failed to load local cookies: %s", e)
+            logger.debug("[FlareSolverr] Failed to load DB cookies for user %d: %s", user_id, e)
 
     payload = {
         "cmd": "request.get",
@@ -266,107 +340,200 @@ async def _scrape_flaresolverr(url: str, proxy: Optional[str], return_cookies: b
 
 # ── Engine 2: Playwright Stealth Browser ──────────────────────────────────────
 
-async def _scrape_playwright(url: str, proxy: Optional[str]) -> tuple[int, str]:
-    """Launch headless browser, simulate human loading, wait for page elements."""
-    async with async_playwright() as p:
-        launch_args = [
-            "--no-sandbox",
-            "--disable-setuid-sandbox",
-            "--disable-dev-shm-usage",
-            "--disable-blink-features=AutomationControlled",
-            "--disable-web-security",
-        ]
-        
-        # Use proper proxy config dict for playwright
-        pw_proxy = None
-        if proxy:
-            from urllib.parse import urlparse
-            parsed = urlparse(proxy)
-            pw_proxy = {"server": f"{parsed.scheme}://{parsed.hostname}:{parsed.port}"}
-            if parsed.username:
-                pw_proxy["username"] = parsed.username
-            if parsed.password:
-                pw_proxy["password"] = parsed.password
+async def _scrape_playwright(url: str, proxy: Optional[str], user_id: int = 0) -> tuple[int, str]:
+    """Launch headless browser with session health monitoring and auto-cleanup."""
+    for attempt in range(2):
+        browser = None
+        context = None
 
-        browser = await p.chromium.launch(
-            headless=True,
-            args=launch_args,
-            proxy=pw_proxy
-        )
-        
-        context = await browser.new_context(
-            user_agent="Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-            viewport={"width": 1280, "height": 800},
-            locale="en-US",
-            timezone_id="Asia/Yerevan",
-        )
-        
-        # Load local cookies
-        import os as _os
-        import json as _json
-        cookies_file = str(config.BASE_DIR / "playwright_cookies.json")
-        if _os.path.exists(cookies_file):
-            try:
-                with open(cookies_file, "r") as f:
-                    local_cookies = _json.load(f)
-                    if local_cookies:
-                        pw_cookies = [
-                            {
-                                "name": c["name"],
-                                "value": c["value"],
-                                "domain": c.get("domain", ".list.am"),
-                                "path": c.get("path", "/"),
-                            }
-                            for c in local_cookies
-                        ]
-                        await context.add_cookies(pw_cookies)
-                        logger.debug("[Playwright] Injected %d cookies into context.", len(pw_cookies))
-            except Exception as e:
-                logger.debug("[Playwright] Failed to load local cookies: %s", e)
+        try:
+            async with async_playwright() as p:
+                launch_args = [
+                    "--no-sandbox",
+                    "--disable-setuid-sandbox",
+                    "--disable-dev-shm-usage",
+                    "--disable-blink-features=AutomationControlled",
+                    "--disable-web-security",
+                ]
 
-        # Inject standard stealth scripts
-        await context.add_init_script("""
-            Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
-            window.chrome = { runtime: {} };
-        """)
+                # Use proper proxy config dict for playwright
+                pw_proxy = None
+                if proxy:
+                    from urllib.parse import urlparse
+                    parsed = urlparse(proxy)
+                    pw_proxy = {"server": f"{parsed.scheme}://{parsed.hostname}:{parsed.port}"}
+                    if parsed.username:
+                        pw_proxy["username"] = parsed.username
+                    if parsed.password:
+                        pw_proxy["password"] = parsed.password
 
-        page = await context.new_page()
-        
-        # Open page and wait
-        response = await page.goto(url, wait_until="domcontentloaded", timeout=45000)
-        status_code = response.status if response else 200
+                browser = await p.chromium.launch(
+                    headless=True,
+                    args=launch_args,
+                    proxy=pw_proxy
+                )
 
-        # Wait for dynamic CF Turnstile / elements
-        await asyncio.sleep(random.uniform(3.0, 6.0))
-        
-        # Scroll down slightly to trigger lazy-loads & simulate human activity
-        await page.mouse.wheel(0, 400)
-        await asyncio.sleep(random.uniform(1.0, 2.5))
+                # ── Load per-user storage_state from DB ──────────────────────
+                loaded_cookies = []
+                if user_id:
+                    try:
+                        storage_json = await _db.get_user_storage_state(user_id)
+                        if storage_json:
+                            import json as _json
+                            parsed = _json.loads(storage_json)
+                            pw_cookies = []
+                            for c in parsed.get("cookies", []):
+                                entry = {
+                                    "name": c.get("name", ""),
+                                    "value": c.get("value", ""),
+                                    "domain": c.get("domain", ".list.am"),
+                                    "path": c.get("path", "/"),
+                                }
+                                if c.get("httpOnly"):
+                                    entry["httpOnly"] = True
+                                if c.get("secure"):
+                                    entry["secure"] = True
+                                pw_cookies.append(entry)
+                            loaded_cookies = (_json.loads(storage_json) if storage_json else {})
+                            logger.debug("[Playwright] Loaded storage_state for user %d (%d cookies).", user_id, len(pw_cookies))
+                    except Exception as e:
+                        logger.debug("[Playwright] Failed to load storage_state for user %d: %s", user_id, e)
 
-        html = await page.content()
-        await context.close()
-        await browser.close()
-        
-        return status_code, html
+                # ── Create context with storage state if available ───────────
+                if loaded_cookies and loaded_cookies.get("cookies"):
+                    context = await browser.new_context(
+                        storage_state=loaded_cookies,
+                        user_agent="Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+                        viewport={"width": 1280, "height": 800},
+                        locale="en-US",
+                        timezone_id="Asia/Yerevan",
+                    )
+                else:
+                    # Fallback: try listam_sessions cookies
+                    if user_id:
+                        try:
+                            sess = await _db.get_listam_session(user_id)
+                            if sess:
+                                import json as _json
+                                fallback_cookies = _json.loads(sess.cookies_json)
+                                context = await browser.new_context(
+                                    user_agent="Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+                                    viewport={"width": 1280, "height": 800},
+                                    locale="en-US",
+                                    timezone_id="Asia/Yerevan",
+                                )
+                                pw_cookies = [
+                                    {
+                                        "name": c["name"],
+                                        "value": c["value"],
+                                        "domain": c.get("domain", ".list.am"),
+                                        "path": c.get("path", "/"),
+                                    }
+                                    for c in fallback_cookies
+                                ]
+                                await context.add_cookies(pw_cookies)
+                                logger.debug("[Playwright] Fallback: injected %d cookies from listam_sessions.", len(pw_cookies))
+                            else:
+                                context = await browser.new_context(
+                                    user_agent="Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+                                    viewport={"width": 1280, "height": 800},
+                                    locale="en-US",
+                                    timezone_id="Asia/Yerevan",
+                                )
+                        except Exception as e:
+                            logger.debug("[Playwright] Fallback cookie load failed for user %d: %s", user_id, e)
+                            context = await browser.new_context(
+                                user_agent="Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+                                viewport={"width": 1280, "height": 800},
+                                locale="en-US",
+                                timezone_id="Asia/Yerevan",
+                            )
+                    else:
+                        context = await browser.new_context(
+                            user_agent="Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+                            viewport={"width": 1280, "height": 800},
+                            locale="en-US",
+                            timezone_id="Asia/Yerevan",
+                        )
+
+                # Inject standard stealth scripts
+                await context.add_init_script("""
+                    Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+                    window.chrome = { runtime: {} };
+                """)
+
+                page = await context.new_page()
+
+                # Open page and wait
+                response = await page.goto(url, wait_until="domcontentloaded", timeout=45000)
+                status_code = response.status if response else 200
+
+                # Wait for dynamic CF Turnstile / elements
+                await asyncio.sleep(random.uniform(3.0, 6.0))
+
+                # Scroll down slightly to trigger lazy-loads & simulate human activity
+                await page.mouse.wheel(0, 400)
+                await asyncio.sleep(random.uniform(1.0, 2.5))
+
+                html = await page.content()
+                await _safe_close_playwright(context, browser)
+
+                return status_code, html
+
+        except Exception as exc:
+            await _safe_close_playwright(context, browser)
+
+            if _is_session_corruption_error(exc) and user_id:
+                await _handle_session_corruption(user_id)
+
+                if attempt == 0:
+                    backoff = 2 ** (attempt + 1)
+                    logger.info(
+                        "[Playwright] Session corrupted for user %d. "
+                        "Clean-slate restart in %ds (attempt %d/2).",
+                        user_id, backoff, attempt + 1,
+                    )
+                    await asyncio.sleep(backoff)
+                    continue
+
+                logger.error(
+                    "[Playwright] Session corruption persists after cleanup for user %d. "
+                    "Exponential backoff applied. Returning error.",
+                    user_id,
+                )
+                await asyncio.sleep(4)
+                return 0, ""
+
+            logger.error(
+                "[Playwright] Browser error for user %d (attempt %d): %s",
+                user_id, attempt + 1, exc,
+            )
+            if attempt == 0:
+                await asyncio.sleep(2)
+                continue
+            return 0, ""
+
+    return 0, ""
 
 
 # ── Engine 3: curl_cffi TLS Impersonation ──────────────────────────────────────
 
-async def _scrape_curl_cffi(url: str, proxy: Optional[str]) -> tuple[int, str]:
+async def _scrape_curl_cffi(url: str, proxy: Optional[str], user_id: int = 0) -> tuple[int, str]:
     """Direct HTTP request using Chrome TLS fingerprinted client."""
-    import os as _os
     import json as _json
 
     proxies = {"http": proxy, "https": proxy} if proxy else None
     
-    cookies_file = str(config.BASE_DIR / "playwright_cookies.json")
-    fs_cookies = []
-    if _os.path.exists(cookies_file):
+    # Load per-user cookies from database instead of shared file
+    fs_cookies: list = []
+    if user_id:
         try:
-            with open(cookies_file, "r") as f:
-                fs_cookies = _json.load(f)
+            sess = await _db.get_listam_session(user_id)
+            if sess:
+                fs_cookies = _json.loads(sess.cookies_json)
+                logger.debug("[curl_cffi] Loaded %d cookies from DB for user %d.", len(fs_cookies), user_id)
         except Exception as e:
-            logger.debug("[curl_cffi] Failed to load local cookies: %s", e)
+            logger.debug("[curl_cffi] Failed to load DB cookies for user %d: %s", user_id, e)
 
     async with AsyncSession(impersonate="chrome124") as session:
         if fs_cookies:
@@ -448,12 +615,16 @@ async def scrape_listings(url: str, user_id: int | None = None) -> list[ListingI
             # 1. FlareSolverr (First Priority if URL is configured)
             if config.FLARESOLVERR_URL:
                 logger.info("[Scraper] Using FlareSolverr Engine: %s", config.FLARESOLVERR_URL)
-                status, html = await _scrape_flaresolverr(url, proxy)
+                try:
+                    status, html = await _scrape_flaresolverr(url, proxy, user_id=user_id or 0)
+                except (asyncio.TimeoutError, aiohttp.ClientError) as exc:
+                    logger.error("[Scraper] FlareSolverr connection error: %s", exc)
+                    status, html = 0, ""
             
             # 2. Playwright (Second Priority/Local Fallback)
             else:
                 logger.info("[Scraper] Using Playwright Stealth Browser Engine")
-                status, html = await _scrape_playwright(url, proxy)
+                status, html = await _scrape_playwright(url, proxy, user_id=user_id or 0)
 
                 
             if _is_blocked(status, html):
@@ -466,11 +637,13 @@ async def scrape_listings(url: str, user_id: int | None = None) -> list[ListingI
                 if not config.FLARESOLVERR_URL:
                     logger.info("[Scraper] Attempting curl_cffi backup request...")
                     try:
-                        status, html = await _scrape_curl_cffi(url, proxy)
+                        status, html = await _scrape_curl_cffi(url, proxy, user_id=user_id or 0)
                         if not _is_blocked(status, html):
                             items = _parse_html(html)
                             if items:
                                 logger.info("[Scraper] curl_cffi backup succeeded!")
+                                if user_id:
+                                    await reset_flaresolverr_failures(user_id)
                                 return items
                     except Exception as e:
                         logger.debug("[Scraper] curl_cffi backup failed: %s", e)
@@ -485,6 +658,8 @@ async def scrape_listings(url: str, user_id: int | None = None) -> list[ListingI
             items = _parse_html(html)
             if items:
                 logger.info("[Scraper] Successful cycle. Parsed %d listings.", len(items))
+                if user_id:
+                    await reset_flaresolverr_failures(user_id)
                 return items
             else:
                 logger.warning("[Scraper] Successful fetch but parsed 0 items. Page structure might have changed.")
@@ -497,6 +672,17 @@ async def scrape_listings(url: str, user_id: int | None = None) -> list[ListingI
             backoff = min(backoff * 2, config.CF_BACKOFF_MAX)
             
     logger.error("[Scraper] Failed to fetch target URL after %d attempts.", config.CF_MAX_RETRIES)
+    
+    # ── Consecutive-failure guard (lock-protected) ─────────────────────────
+    if user_id:
+        fail_count = await _inc_flaresolverr_failures(user_id)
+        logger.warning(
+            "[Scraper] FlareSolverr consecutive-failure count for user %d: %d.",
+            user_id, fail_count,
+        )
+        if fail_count >= 2:
+            asyncio.create_task(_invalidate_user_session(user_id))
+            await reset_flaresolverr_failures(user_id)
     return []
 
 
@@ -663,7 +849,7 @@ def is_timestamp_recent(timestamp_str: str, max_age_minutes: int = 6) -> bool:
 
 
 
-async def scrape_item_details(listing_id: str) -> tuple[str, str]:
+async def scrape_item_details(listing_id: str, user_id: int = 0) -> tuple[str, str]:
     """
     Fetch an individual listing page and return (timestamp, phone).
 
@@ -714,9 +900,13 @@ async def scrape_item_details(listing_id: str) -> tuple[str, str]:
         logger.debug("[Scraper] Slow path starting method: %s, proxy: %s", "flaresolverr" if config.FLARESOLVERR_URL else "playwright", _masked_proxy)
         
         if config.FLARESOLVERR_URL:
-            status, html = await _scrape_flaresolverr(url, proxy)
+            try:
+                status, html = await _scrape_flaresolverr(url, proxy, user_id=user_id)
+            except (asyncio.TimeoutError, aiohttp.ClientError) as exc:
+                logger.error("[Scraper] FlareSolverr connection error in detail fetch: %s", exc)
+                status, html = 0, ""
         else:
-            status, html = await _scrape_playwright(url, proxy)
+            status, html = await _scrape_playwright(url, proxy, user_id=user_id)
             
         logger.debug("[Scraper] Slow path method returned status: %s, len(html): %s", status, len(html or ""))
 
@@ -793,7 +983,7 @@ async def scrape_item_details_with_auth(listing_id: str, user_id: int) -> tuple[
     if not has_session:
         # No stored session — fall back to unauthenticated fast path for phone
         logger.debug("[Scraper] No session for user %d, using unauthenticated phone fetch", user_id)
-        _, phone = await scrape_item_details(listing_id)
+        _, phone = await scrape_item_details(listing_id, user_id=user_id)
         return timestamp, phone
 
     # ── Step 3: Use Playwright with stored cookies to get phone ───────────────
@@ -914,12 +1104,16 @@ async def scrape_item_details_with_auth(listing_id: str, user_id: int) -> tuple[
                 )
 
             except Exception as page_exc:
+                if _is_session_corruption_error(page_exc):
+                    await _handle_session_corruption(user_id)
                 logger.error("[Scraper] Auth Playwright page error for %s: %s", listing_id, page_exc)
             finally:
                 await context.close()
                 await browser.close()
 
     except Exception as pw_exc:
+        if _is_session_corruption_error(pw_exc):
+            await _handle_session_corruption(user_id)
         logger.error("[Scraper] Auth Playwright launch failed for %s: %s", listing_id, pw_exc)
 
     return timestamp, phone
@@ -939,7 +1133,7 @@ def _format_phone_digits(digits: str) -> str:
 # Keep backward-compat alias so nothing else breaks
 async def scrape_item_timestamp(listing_id: str) -> str:
     """Deprecated: use scrape_item_details() instead."""
-    ts, _ = await scrape_item_details(listing_id)
+    ts, _ = await scrape_item_details(listing_id, user_id=0)
     return ts
 
 

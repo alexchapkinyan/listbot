@@ -117,6 +117,20 @@ class ListamSession(Base):
     created_at   = Column(DateTime,   default=lambda: datetime.now(timezone.utc))
     expires_at   = Column(DateTime,   nullable=False)
 
+
+class UserSessionState(Base):
+    """
+    Per-user Playwright storage state for multi-user session isolation.
+    Stores the full Playwright storage_state JSON (including cookies and localStorage)
+    so each user has their own authenticated browser context.
+    """
+    __tablename__ = "user_sessions"
+
+    user_id       = Column(BigInteger, primary_key=True)
+    storage_state = Column(Text,       nullable=False)
+    created_at    = Column(DateTime,   default=lambda: datetime.now(timezone.utc))
+
+
 # ── Engine & Session factory ──────────────────────────────────────────────────
 
 engine   = None
@@ -706,3 +720,44 @@ async def delete_listam_session(chat_id: int) -> None:
             if row:
                 await session.delete(row)
     logger.debug("[DB] Deleted List.am session for user %d.", chat_id)
+
+
+# ── Playwright storage state management ──────────────────────────────────────
+
+async def save_user_storage_state(user_id: int, storage_state: str) -> None:
+    """
+    Upsert Playwright storage_state JSON for a user.
+    The storage_state contains cookies + localStorage required to
+    restore an authenticated Playwright browser context.
+    """
+    async with get_session() as session:
+        async with session.begin():
+            existing = await session.get(UserSessionState, user_id)
+            if existing:
+                existing.storage_state = storage_state
+                existing.created_at    = datetime.now(timezone.utc)
+            else:
+                session.add(UserSessionState(
+                    user_id       = user_id,
+                    storage_state = storage_state,
+                ))
+    logger.debug("[DB] Saved storage state for user %d.", user_id)
+
+
+async def get_user_storage_state(user_id: int) -> str | None:
+    """Return Playwright storage_state JSON for a user, or None."""
+    async with get_session() as session:
+        row = await session.get(UserSessionState, user_id)
+        if row:
+            return row.storage_state
+        return None
+
+
+async def delete_user_storage_state(user_id: int) -> None:
+    """Remove the stored Playwright storage state for a user."""
+    async with get_session() as session:
+        async with session.begin():
+            row = await session.get(UserSessionState, user_id)
+            if row:
+                await session.delete(row)
+    logger.debug("[DB] Deleted storage state for user %d.", user_id)

@@ -20,7 +20,7 @@ from bs4 import BeautifulSoup
 from curl_cffi.requests import AsyncSession
 
 import config
-from scraper import _scrape_flaresolverr, _fetch_phone_for_listing
+from scraper import _scrape_flaresolverr, _fetch_phone_for_listing, _is_session_corruption_error, _handle_session_corruption, _safe_close_playwright
 
 logger = logging.getLogger(__name__)
 
@@ -243,27 +243,25 @@ async def _scrape_listing_detail(
 
     page_url = f"https://www.list.am/item/{listing_id}"
 
-    # ── Load stored session cookies from shared playwright_cookies.json ────────
+    # ── Load per-user storage state or session cookies ─────────────────────────
     stored_cookies: list = []
     stored_ua: str = (
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
         "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
     )
+    storage_state: dict | None = None
 
-    cookies_file = str(config.BASE_DIR / "playwright_cookies.json")
-    if _os.path.exists(cookies_file):
+    if user_id:
         try:
-            with open(cookies_file, "r") as f:
-                stored_cookies = _json.load(f)
-                logger.debug(
-                    "[Brochure] Loaded %d cookies from playwright_cookies.json",
-                    len(stored_cookies),
-                )
-        except Exception as _ce:
-            logger.warning("[Brochure] Could not load session cookies: %s", _ce)
+            import database as _db
+            _state = await _db.get_user_storage_state(user_id)
+            if _state and isinstance(_state, dict):
+                storage_state = _state
+                logger.debug("[Brochure] Loaded storage_state from DB for user %d", user_id)
+        except Exception as _se:
+            logger.warning("[Brochure] Could not load storage_state: %s", _se)
 
-    # Fallback to DB session
-    if not stored_cookies and user_id:
+    if not storage_state and user_id:
         try:
             import database as _db
             _sess = await _db.get_listam_session(user_id)
@@ -278,7 +276,6 @@ async def _scrape_listing_detail(
         except Exception as _ce:
             logger.warning("[Brochure] Could not load DB session cookies: %s", _ce)
 
-    # Convert to Playwright cookie format
     pw_cookies = []
     for c in stored_cookies:
         pw_c = {
@@ -307,17 +304,20 @@ async def _scrape_listing_detail(
                         "--disable-blink-features=AutomationControlled",
                     ],
                 )
-                context = await browser.new_context(
-                    user_agent=stored_ua,
-                    viewport={"width": 1280, "height": 800},
-                    locale="hy-AM",
-                    timezone_id="Asia/Yerevan",
-                )
+                context_kwargs = {
+                    "user_agent": stored_ua,
+                    "viewport": {"width": 1280, "height": 800},
+                    "locale": "hy-AM",
+                    "timezone_id": "Asia/Yerevan",
+                }
+                if storage_state:
+                    context_kwargs["storage_state"] = storage_state
+                context = await browser.new_context(**context_kwargs)
                 await context.add_init_script(
                     "Object.defineProperty(navigator,'webdriver',{get:()=>undefined});"
                     "window.chrome={runtime:{}};"
                 )
-                if pw_cookies:
+                if pw_cookies and not storage_state:
                     await context.add_cookies(pw_cookies)
 
                 page = await context.new_page()
@@ -356,7 +356,7 @@ async def _scrape_listing_detail(
                         pass
 
                     # ── Address ───────────────────────────────────────────────────
-                    for sel in [".loc", ".address", "[itemprop='addressLocality']"]:
+                    for sel in [".loc", ".address", "[itemprop='addressLocality']", ".location", "a[href*='/category/']"]:
                         try:
                             el = await page.query_selector(sel)
                             if el:
@@ -366,7 +366,7 @@ async def _scrape_listing_detail(
                             pass
 
                     # ── Date ──────────────────────────────────────────────────────
-                    for sel in [".footer", ".dldate", "time", ".d"]:
+                    for sel in [".footer", ".dldate", "time", ".d", "[datetime]", ".date"]:
                         try:
                             el = await page.query_selector(sel)
                             if el:
@@ -599,15 +599,18 @@ async def _scrape_listing_detail(
                     )
 
                 except Exception as inner_exc:
+                    if _is_session_corruption_error(inner_exc):
+                        await _handle_session_corruption(user_id)
                     logger.error(
                         "[Brochure] Playwright page error for %s (attempt %d): %s",
                         listing_id, attempt, inner_exc, exc_info=True,
                     )
                 finally:
-                    await context.close()
-                    await browser.close()
+                    await _safe_close_playwright(context, browser)
 
         except Exception as exc:
+            if _is_session_corruption_error(exc):
+                await _handle_session_corruption(user_id)
             logger.error(
                 "[Brochure] Playwright launch failed for %s (attempt %d): %s",
                 listing_id, attempt, exc, exc_info=True,

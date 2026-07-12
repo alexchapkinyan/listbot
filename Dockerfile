@@ -13,10 +13,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /app
 
 # Pre-download DejaVuSans.ttf locally to prevent runtime downloads & subsetting delays
-RUN wget -q -O DejaVuSans.ttf https://github.com/dejavu-fonts/dejavu-fonts/raw/master/resources/ttf/DejaVuSans.ttf
+RUN cp /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf /app/DejaVuSans.ttf
 
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt setuptools
 
 # Install Playwright Chromium and its system dependencies
 # (We install system deps so local Playwright engine works in Docker without GUI errors)

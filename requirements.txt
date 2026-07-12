@@ -8,6 +8,7 @@ curl_cffi==0.7.3
 playwright>=1.48.0
 playwright-stealth==2.0.3
 undetected-chromedriver==3.5.5
+selenium-stealth==1.0.6
 
 # ── HTML parsing ──────────────────────────────────────────────────────────────
 beautifulsoup4==4.12.3

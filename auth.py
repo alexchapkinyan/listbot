@@ -505,8 +505,9 @@ async def launch_guided_login(
 
     The user logs in manually inside the browser. This function monitors the
     current URL; as soon as it contains '/my' (successful login redirect), it
-    extracts all cookies from the context, saves them to playwright_cookies.json,
-    and calls ``on_success(cookies: list[dict])`` with the extracted cookie list.
+    extracts all cookies from the context and calls
+    ``on_success(cookies: list[dict])`` with the extracted cookie list.
+    Persistence to the database is handled by the on_success callback.
     The browser then closes automatically.
 
     If the user doesn't log in within ``timeout_seconds`` the browser closes and
@@ -514,15 +515,12 @@ async def launch_guided_login(
     """
     logger.info("[UC-Guide] Launching visible browser for guided login...")
 
-    cookies_file = str(config.BASE_DIR / "playwright_cookies.json")
-
     def run_blocking():
         import undetected_chromedriver as uc
         import time
         import random as _random
         import os
         import shutil
-        from selenium_stealth import stealth
 
         # Pool of realistic modern desktop UAs — pick one randomly each run
         _UA_POOL = [
@@ -559,6 +557,7 @@ async def launch_guided_login(
             
             # Apply selenium-stealth to mask automation
             try:
+                from selenium_stealth import stealth
                 stealth(
                     d,
                     languages=["en-US", "en", "hy-AM", "hy"],
@@ -829,15 +828,7 @@ async def launch_guided_login(
         cookie_names = [c["name"] for c in cookie_list]
         logger.info("[UC-Guide] Extracted %d cookies: %s", len(cookie_list), cookie_names)
 
-        # Persist to disk
-        try:
-            with open(cookies_file, "w") as f:
-                json.dump(cookie_list, f, indent=2)
-            logger.info("[UC-Guide] Cookies saved to %s", cookies_file)
-        except Exception as save_err:
-            logger.warning("[UC-Guide] Failed to save cookies to disk: %s", save_err)
-
-        # Notify caller
+        # Notify caller — persistence is handled by on_success callback in bot.py
         await on_success(cookie_list)
     else:
         # "timeout", "error", "missing_session", or empty list

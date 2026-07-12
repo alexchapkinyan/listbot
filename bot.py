@@ -29,8 +29,6 @@ from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.filters import Command, CommandObject
-from aiogram.fsm.context import FSMContext
-from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import (
     Message,
@@ -48,6 +46,7 @@ import database
 import auth as listam_auth
 from auth import is_session_valid
 from scraper import scrape_listings, scrape_item_details, scrape_item_details_with_auth, is_timestamp_recent
+import scraper as _scraper_mod
 from pdf_brochure import generate_brochure_pdf
 
 logger = logging.getLogger(__name__)
@@ -59,14 +58,6 @@ bot = Bot(
     default=DefaultBotProperties(parse_mode=ParseMode.HTML),
 )
 dp = Dispatcher(storage=MemoryStorage())
-
-
-# ── FSM States ────────────────────────────────────────────────────────────────
-
-class LoginStates(StatesGroup):
-    waiting_phone    = State()
-    waiting_password = State()
-    waiting_captcha  = State()
 
 
 # ── Access-control middleware ─────────────────────────────────────────────────
@@ -178,22 +169,29 @@ def _build_pdf_keyboard(listing_id: str) -> InlineKeyboardMarkup:
 
 
 async def safe_send_message(chat_id: int, text: str, **kwargs) -> bool:
-    """Send a message safely. If the user blocked the bot or chat is not found, deactivate them."""
-    try:
-        await bot.send_message(chat_id=chat_id, text=text, **kwargs)
-        # Move jitter sleep here to prevent flooding/rate-limiting on all Telegram sends
-        await asyncio.sleep(random.uniform(1.2, 3.0))
-        return True
-    except TelegramForbiddenError as exc:
-        logger.warning("[Bot] User %d blocked the bot. Deactivating. Info: %s", chat_id, exc)
-        await database.deactivate_user(chat_id)
-    except Exception as exc:
-        exc_str = str(exc).lower()
-        if "forbidden" in exc_str or "blocked" in exc_str or "chat not found" in exc_str:
-            logger.warning("[Bot] User %d unreachable. Deactivating. Info: %s", chat_id, exc)
+    """Send a message safely with retry for transient network errors."""
+    for attempt in range(3):
+        try:
+            await bot.send_message(chat_id=chat_id, text=text, **kwargs)
+            await asyncio.sleep(random.uniform(1.2, 3.0))
+            return True
+        except TelegramForbiddenError as exc:
+            logger.warning("[Bot] User %d blocked the bot. Deactivating. Info: %s", chat_id, exc)
             await database.deactivate_user(chat_id)
-        else:
-            logger.error("[Bot] Failed to send message to user %d: %s", chat_id, exc)
+            return False
+        except (ConnectionResetError, ConnectionAbortedError, ConnectionRefusedError) as exc:
+            logger.warning("[Bot] Transient connection error to user %d (attempt %d/3): %s", chat_id, attempt + 1, exc)
+            if attempt < 2:
+                await asyncio.sleep(2 ** attempt)
+            continue
+        except Exception as exc:
+            exc_str = str(exc).lower()
+            if "forbidden" in exc_str or "blocked" in exc_str or "chat not found" in exc_str:
+                logger.warning("[Bot] User %d unreachable. Deactivating. Info: %s", chat_id, exc)
+                await database.deactivate_user(chat_id)
+            else:
+                logger.error("[Bot] Failed to send message to user %d: %s", chat_id, exc)
+            return False
     return False
 
 
@@ -205,6 +203,18 @@ def _uptime_str() -> str:
     h, rem = divmod(secs, 3600)
     m, s   = divmod(rem, 60)
     return f"{h}h {m}m {s}s"
+
+
+def _cleanup_legacy_cookie_file() -> None:
+    """Remove the shared playwright_cookies.json if it still exists."""
+    import os as _os
+    path = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "playwright_cookies.json")
+    if _os.path.exists(path):
+        try:
+            _os.remove(path)
+            logger.info("Removed legacy playwright_cookies.json")
+        except Exception as exc:
+            logger.warning("Could not remove playwright_cookies.json: %s", exc)
 
 
 # ── Seed helper — runs ONCE on first /start ──────────────────────────────────
@@ -276,7 +286,7 @@ async def send_listing_alert(chat_id: int, item) -> bool:
 # ── Commands — open to all users ──────────────────────────────────────────────
 
 @dp.message(Command("start"))
-async def cmd_start(message: Message, command: CommandObject, state: FSMContext) -> None:
+async def cmd_start(message: Message, command: CommandObject) -> None:
     """
     /start entry-point. Two flows:
       A) No argument — if already allowed, show category menu. Otherwise, Access Denied.
@@ -344,85 +354,208 @@ async def cmd_start(message: Message, command: CommandObject, state: FSMContext)
     )
     logger.info("User %d (%s) started the bot (token=%r).", user.id, user.username, token_arg or None)
 
-    # ── Check List.am session — prompt login if missing ───────────────────────
-    session_row = await database.get_listam_session(user.id)
-    if not session_row:
-        await message.answer(
-            "🔐 <b>List.am մուտք</b>\n\n"
-            "Հեռախոսահամարը ստանալու համար անհրաժեշտ է մուտք գործել List.am-ի Ձեր հաշիվ։\n\n"
-            "📱 Խնդրում ենք մուտքագրել Ձեր <b>List.am-ի հեռախոսահամարը</b>\n"
-            "<i>(Օրինակ՝ +37491234567)</i>"
-        )
-        await state.set_state(LoginStates.waiting_phone)
 
+# ── /login — Per-user List.am login via auth module ───────────────────────────
 
-# ── List.am Login FSM ─────────────────────────────────────────────────────────
+_login_pending_passwords: dict[int, dict] = {}
 
-@dp.message(LoginStates.waiting_phone)
-async def process_login_phone(message: Message, state: FSMContext) -> None:
-    """Receive the user's List.am phone number and ask for password."""
-    phone = (message.text or "").strip()
-    if not phone:
-        await message.answer("⚠️ Խնդրում ենք մուտքագրել վավեր հեռախոսահամար։")
-        return
-    await state.update_data(listam_phone=phone)
-    await message.answer(
-        "🔑 Շնորհակալություն։\n\n"
-        "Հիմա մուտքագրեք Ձեր <b>List.am-ի գաղտնաբառը</b>\n"
-        "<i>Հաղորդագրությունը կկործանվի ուղարկելուց հետո։</i>",
-    )
-    await state.set_state(LoginStates.waiting_password)
-
-
-@dp.message(LoginStates.waiting_password)
-async def process_login_password(message: Message, state: FSMContext) -> None:
-    """Receive password, attempt login, cache cookies if successful."""
+@dp.message(Command("login"))
+async def cmd_login(message: Message, command: CommandObject) -> None:
+    """
+    /login [phone] — Log in to List.am for phone-number extraction.
+    If phone is provided as an argument, prompts for password; otherwise asks
+    for the phone number first.
+    """
     user = message.from_user
     if not user:
         return
 
-    password = (message.text or "").strip()
-    # Delete the password message immediately for security
-    try:
-        await message.delete()
-    except Exception:
-        pass
-
-    if not password:
-        await message.answer("⚠️ Խնդրում ենք մուտքագրել վավեր գաղտնաբառ։")
+    phone_arg = (command.args or "").strip()
+    if not phone_arg:
+        await message.answer(
+            "🔐 <b>List.am մուտք</b>\n\n"
+            "Հեռախոսահամարը ստանալու համար անհրաժեշտ է մուտք գործել List.am-ի Ձեր հաշիվ։\n\n"
+            "📱 Խնդրում եմ մուտքագրել Ձեր <b>List.am-ի հեռախոսահամարը</b>\n"
+            "<i>(Օրինակ՝ +37491234567)</i>"
+        )
         return
-
-    fsm_data  = await state.get_data()
-    phone     = fsm_data.get("listam_phone", "")
 
     import random
     proxy = random.choice(config.PROXY_LIST) if config.PROXY_LIST else None
+    _login_pending_passwords[user.id] = {"phone": phone_arg, "proxy": proxy}
+    await message.answer(
+        "🔑 Շնորհակալություն։\n\n"
+        "Հիմա մուտքագրեք Ձեր <b>List.am-ի գաղտնաբառը</b>\n"
+        "<i>Հաղորդագրությունը կկործանվի ուղարկելուց հետո։</i>\n\n"
+        f"📞 <b>Հեռախոսահամար՝</b> <code>{phone_arg}</code>",
+    )
 
-    wait_msg = await message.answer("⏳ <b>Մտնում ենք List.am...</b> Խնդրում ենք սպասել։")
 
-    result = None
-    for attempt in range(3):
+@dp.message(F.text)
+async def handle_auth_reply(message: Message) -> None:
+    """
+    Catch-all handler for plain-text messages during the login flow.
+    Routes to password step or captcha step depending on pending state.
+    """
+    user = message.from_user
+    if not user or user.id not in _login_pending_passwords:
+        return
+
+    pending = _login_pending_passwords[user.id]
+
+    # ── Password step ──────────────────────────────────────────────────────
+    if "password" not in pending:
+        password = (message.text or "").strip()
         try:
-            result = await listam_auth.login_to_listam(phone, password, proxy=proxy)
-        except Exception as exc:
-            logger.error("[Auth] login_to_listam raised for user %d: %s", user.id, exc)
-            result = None
+            await message.delete()
+        except Exception:
+            pass
+        if not password:
+            await message.answer("⚠️ Խնդրում ենք մուտքագրել վավեր գաղտնաբառ։")
+            return
+
+        pending["password"] = password
+        phone = pending["phone"]
+        proxy = pending.get("proxy")
+        wait_msg = await message.answer("⏳ <b>Մտնում ենք List.am...</b> Խնդրում ենք սպասել։")
+
+        result = None
+        for attempt in range(3):
+            try:
+                result = await listam_auth.login_to_listam(phone, password, proxy=proxy)
+            except Exception as exc:
+                logger.error("[Auth] login_to_listam raised for user %d: %s", user.id, exc)
+                result = None
+            if not result:
+                break
+            if result.get("status") == "captcha":
+                captcha_url  = result.get("captcha_url")
+                captcha_path = result.get("captcha_file_path") or ""
+                is_url_valid = captcha_url and any(x in captcha_url.lower() for x in ["captcha", "/img/"])
+                if not is_url_valid:
+                    logger.warning("[Bot] Attempt %d: Invalid captcha URL (%r). Discarding and retrying.", attempt + 1, captcha_url)
+                    if captcha_path:
+                        try:
+                            import os as _os
+                            if _os.path.exists(captcha_path):
+                                _os.remove(captcha_path)
+                        except Exception:
+                            pass
+                    await asyncio.sleep(2.0)
+                    continue
+                break
+            else:
+                break
+
+        try:
+            await wait_msg.delete()
+        except Exception:
+            pass
 
         if not result:
-            break
+            await message.answer(
+                "❌ <b>Մուտքը ձախողվեց։</b>\n\n"
+                "Հեռախոսահամարը կամ գաղտնաբառը սխալ է, կամ List.am-ը արգելափակել է հարցումը։\n\n"
+                "Փորձեք կրկին — /login հրամանով:"
+            )
+            _login_pending_passwords.pop(user.id, None)
+            return
 
+        # ── Captcha required ────────────────────────────────────────────
         if result.get("status") == "captcha":
+            captcha_url     = result["captcha_url"]
+            captcha_headers = result["captcha_headers"]
+            auth_state_data = result["state_data"]
+
+            captcha_bytes = result.get("captcha_bytes")
+            if not captcha_bytes and result.get("captcha_file_path"):
+                try:
+                    with open(result["captcha_file_path"], "rb") as _cf:
+                        captcha_bytes = _cf.read()
+                except Exception as _f_exc:
+                    logger.warning("[Auth] Failed to read pre-downloaded captcha file: %s", _f_exc)
+
+            if not captcha_bytes:
+                import aiohttp as _aiohttp
+                try:
+                    async with _aiohttp.ClientSession(headers=captcha_headers) as _sess:
+                        async with _sess.get(captcha_url, timeout=_aiohttp.ClientTimeout(total=10)) as _r:
+                            if _r.status == 200:
+                                captcha_bytes = await _r.read()
+                except Exception as _cap_exc:
+                    logger.warning("[Auth] Fallback captcha image download failed: %s", _cap_exc)
+
+            if captcha_bytes:
+                await bot.send_photo(
+                    chat_id=user.id,
+                    photo=BufferedInputFile(captcha_bytes, filename="captcha.png"),
+                    caption=(
+                        "\U0001f512 <b>Captcha հաստատում պահանջվում է</b>\n\n"
+                        "Խնդրում ենք մուտքագրել նկարի կոդը ստորև՝ լոգինը ավարտելու համար:"
+                    ),
+                )
+                pending.update({
+                    "phone": phone,
+                    "password": password,
+                    "proxy": proxy,
+                    "captcha_state_data": auth_state_data,
+                    "waiting_captcha": True,
+                })
+            else:
+                await message.answer(
+                    "\U0001f512 Captcha-ի նկարը բեռնել չհաջողվեց։\n"
+                    "Խնդրում ենք կրկին փորձել /login հրամանով:"
+                )
+                _login_pending_passwords.pop(user.id, None)
+            return
+
+        # ── Successful login ────────────────────────────────────────────
+        _login_pending_passwords.pop(user.id, None)
+        cookies_json = json.dumps(result["cookies"])
+        user_agent   = result.get("user_agent", "")
+        await database.save_listam_session(user.id, cookies_json, user_agent, ttl_hours=24)
+        account_name = result.get("account_name", "List.am Օգտատեր")
+        await message.answer(
+            f"✅ <b>List.am-ի մուտքը հաջողվեց!</b>\n"
+            f"👤 <b>Ակաունտ՝</b> {account_name}\n\n"
+            f"Հեռախոսահամարները կհայտնվեն PDF-ներում ինքնաբերաբար։"
+        )
+        logger.info("[Auth] User %d successfully logged in to List.am as %s.", user.id, account_name)
+        await _scraper_mod.reset_flaresolverr_failures(user.id)
+        return
+
+    # ── Captcha reply step ────────────────────────────────────────────────────
+    if pending.get("waiting_captcha"):
+        captcha_code = (message.text or "").strip()
+        if not captcha_code:
+            await message.answer("⚠️ Խնդրում ենք մուտքագրել captcha-ի կոդը:")
+            return
+
+        phone         = pending.get("phone", "")
+        password      = pending.get("password", "")
+        proxy         = pending.get("proxy")
+        captcha_sdata = pending.get("captcha_state_data", {})
+
+        wait_msg = await message.answer("⏳ <b>Հաստատում ենք captcha-ն...</b> Խնդրում ենք սպասել։")
+
+        result = None
+        try:
+            result = await listam_auth.login_to_listam(
+                phone, password,
+                proxy=proxy,
+                captcha_code=captcha_code,
+                state_data=captcha_sdata,
+            )
+        except Exception as exc:
+            logger.error("[Auth] Captcha login_to_listam raised for user %d: %s", user.id, exc)
+            result = None
+
+        if result and result.get("status") == "captcha":
             captcha_url  = result.get("captcha_url")
             captcha_path = result.get("captcha_file_path") or ""
-
-            # Pre-check: URL must contain captcha/img pattern
             is_url_valid = captcha_url and any(x in captcha_url.lower() for x in ["captcha", "/img/"])
-
             if not is_url_valid:
-                logger.warning(
-                    "[Bot] Attempt %d: Invalid captcha URL (%r). Discarding and retrying.",
-                    attempt + 1, captcha_url
-                )
+                logger.warning("[Bot] Captcha resubmission returned invalid URL (%r). Asking user to restart.", captcha_url)
                 if captcha_path:
                     try:
                         import os as _os
@@ -430,235 +563,89 @@ async def process_login_password(message: Message, state: FSMContext) -> None:
                             _os.remove(captcha_path)
                     except Exception:
                         pass
-                # Small pause then retry with a fresh session
-                await asyncio.sleep(2.0)
-                continue
+                result = None
 
-            # Captcha URL looks valid — proceed
-            break
-        else:
-            # Successful login or absolute failure, proceed
-            break
+        try:
+            await wait_msg.delete()
+        except Exception:
+            pass
 
-
-    try:
-        await wait_msg.delete()
-    except Exception:
-        pass
-
-    if not result:
-        await message.answer(
-            "❌ <b>Մուտքը ձախողվեց։</b>\n\n"
-            "Հեռախոսահամարը կամ գաղտնաբառը սխալ է, կամ List.am-ը արգելափակել է հարցումը։\n\n"
-            "Փորձեք կրկին — մուտքագրեք Ձեր <b>List.am-ի հեռախոսահամարը</b>."
-        )
-        await state.set_state(LoginStates.waiting_phone)
-        return
-
-    # ── Captcha required ─────────────────────────────────────────────────────
-    if result.get("status") == "captcha":
-        captcha_url     = result["captcha_url"]
-        captcha_headers = result["captcha_headers"]
-        auth_state_data = result["state_data"]
-
-        captcha_bytes = result.get("captcha_bytes")
-        if not captcha_bytes and result.get("captcha_file_path"):
-            try:
-                with open(result["captcha_file_path"], "rb") as _cf:
-                    captcha_bytes = _cf.read()
-            except Exception as _f_exc:
-                logger.warning("[Auth] Failed to read pre-downloaded captcha file: %s", _f_exc)
-
-        if not captcha_bytes:
-            import aiohttp as _aiohttp
-            try:
-                async with _aiohttp.ClientSession(headers=captcha_headers) as _sess:
-                    async with _sess.get(captcha_url, timeout=_aiohttp.ClientTimeout(total=10)) as _r:
-                        if _r.status == 200:
-                            captcha_bytes = await _r.read()
-            except Exception as _cap_exc:
-                logger.warning("[Auth] Fallback captcha image download failed: %s", _cap_exc)
-
-        if captcha_bytes:
-            await bot.send_photo(
-                chat_id=user.id,
-                photo=BufferedInputFile(captcha_bytes, filename="captcha.png"),
-                caption=(
-                    "\U0001f512 <b>Captcha հաստատում պահանջվում է</b>\n\n"
-                    "Խնդրում ենք մուտքագրել նկարի կոդը ստորև՝ լոգինը ավարտելու համար:"
-                ),
-            )
-        else:
+        if not result:
             await message.answer(
-                "\U0001f512 Captcha-ի նկարը բեռնել չհաջողվեց։\n"
-                "Խնդրում ենք կրկին փորձել /login հրամանով:"
-            )
-            await state.set_state(LoginStates.waiting_phone)
-            return
-
-        await state.update_data(
-            listam_phone=phone,
-            listam_password=password,
-            listam_proxy=proxy,
-            captcha_state_data=auth_state_data,
-        )
-        await state.set_state(LoginStates.waiting_captcha)
-        return
-
-    # ── Successful login ─────────────────────────────────────────────────────
-    cookies_json = json.dumps(result["cookies"])
-    user_agent   = result.get("user_agent", "")
-    await database.save_listam_session(user.id, cookies_json, user_agent, ttl_hours=24)
-    await state.clear()
-
-    account_name = result.get("account_name", "List.am Օգտատեր")
-    await message.answer(
-        f"✅ <b>List.am-ի մուտքը հաջողվեց!</b>\n"
-        f"👤 <b>Ակաունտ՝</b> {account_name}\n\n"
-        f"Հեռախոսահամարները կհայտնվեն PDF-ներում ինքնաբերաբար։"
-    )
-    logger.info("[Auth] User %d successfully logged in to List.am as %s.", user.id, account_name)
-
-
-# ── Captcha reply handler ─────────────────────────────────────────────────────
-
-@dp.message(LoginStates.waiting_captcha)
-async def process_captcha_reply(message: Message, state: FSMContext) -> None:
-    """Handle the user's captcha code input and complete the login."""
-    user = message.from_user
-    if not user:
-        return
-
-    captcha_code = (message.text or "").strip()
-    if not captcha_code:
-        await message.answer("⚠️ Խնդրում ենք մուտքագրել captcha-ի կոդը:")
-        return
-
-    fsm_data        = await state.get_data()
-    phone           = fsm_data.get("listam_phone", "")
-    password        = fsm_data.get("listam_password", "")
-    proxy           = fsm_data.get("listam_proxy", None)
-    captcha_sdata   = fsm_data.get("captcha_state_data", {})
-
-    wait_msg = await message.answer("⏳ <b>Հաստատում ենք captcha-ն...</b> Խնդրում ենք սպասել։")
-
-    result = None
-    try:
-        result = await listam_auth.login_to_listam(
-            phone, password,
-            proxy=proxy,
-            captcha_code=captcha_code,
-            state_data=captcha_sdata,
-        )
-    except Exception as exc:
-        logger.error("[Auth] Captcha login_to_listam raised for user %d: %s", user.id, exc)
-        result = None
-
-    # If the result is another captcha, validate the URL before attempting to display it
-    if result and result.get("status") == "captcha":
-        captcha_url  = result.get("captcha_url")
-        captcha_path = result.get("captcha_file_path") or ""
-        is_url_valid = captcha_url and any(x in captcha_url.lower() for x in ["captcha", "/img/"])
-        if not is_url_valid:
-            logger.warning("[Bot] Captcha resubmission returned invalid URL (%r). Asking user to restart.", captcha_url)
-            if captcha_path:
-                try:
-                    import os as _os
-                    if _os.path.exists(captcha_path):
-                        _os.remove(captcha_path)
-                except Exception:
-                    pass
-            result = None  # Treat as failure, ask user to /login again
-
-
-    try:
-        await wait_msg.delete()
-    except Exception:
-        pass
-
-    if not result:
-        await message.answer(
-            "❌ <b>Captcha-ի հաստատումը ձախողվեց։</b>\n\n"
-            "Կոդը սխալ էր կամ ժամկետը լրացել է։\n"
-            "Փորձեք կրկին — մուտքագրեք Ձեր <b>List.am-ի հեռախոսահամարը</b>."
-        )
-        await state.set_state(LoginStates.waiting_phone)
-        return
-
-    # Another captcha round
-    if result.get("status") == "captcha":
-        captcha_url     = result["captcha_url"]
-        captcha_headers = result["captcha_headers"]
-        auth_state_data = result["state_data"]
-
-        captcha_bytes = result.get("captcha_bytes")
-        if not captcha_bytes and result.get("captcha_file_path"):
-            try:
-                with open(result["captcha_file_path"], "rb") as _cf:
-                    captcha_bytes = _cf.read()
-            except Exception as _f_exc:
-                logger.warning("[Auth] Failed to read pre-downloaded captcha file: %s", _f_exc)
-
-        if not captcha_bytes:
-            import aiohttp as _aiohttp
-            try:
-                async with _aiohttp.ClientSession(headers=captcha_headers) as _sess:
-                    async with _sess.get(captcha_url, timeout=_aiohttp.ClientTimeout(total=10)) as _r:
-                        if _r.status == 200:
-                            captcha_bytes = await _r.read()
-            except Exception as _cap_exc:
-                logger.warning("[Auth] Fallback captcha re-download failed: %s", _cap_exc)
-
-        if captcha_bytes:
-            await bot.send_photo(
-                chat_id=user.id,
-                photo=BufferedInputFile(captcha_bytes, filename="captcha.png"),
-                caption=(
-                    "\U0001f512 <b>Captcha հաստատում պահանջվում է (կրկնվեց)</b>\n\n"
-                    "Խնդրում ենք մուտքագրել նկարի կոդը ստորև:"
-                ),
-            )
-        else:
-            await message.answer(
-                "\U0001f512 Captcha-ի նկարը բեռնել չհաջողվեց։\n"
+                "❌ <b>Captcha-ի հաստատումը ձախողվեց։</b>\n\n"
+                "Կոդը սխալ էր կամ ժամկետը լրացել է։\n"
                 "Փորձեք կրկին /login հրամանով:"
             )
-            await state.set_state(LoginStates.waiting_phone)
+            _login_pending_passwords.pop(user.id, None)
             return
 
-        await state.update_data(
-            listam_phone=phone,
-            listam_password=password,
-            listam_proxy=proxy,
-            captcha_state_data=auth_state_data,
+        if result.get("status") == "captcha":
+            captcha_url     = result["captcha_url"]
+            captcha_headers = result["captcha_headers"]
+            auth_state_data = result["state_data"]
+
+            captcha_bytes = result.get("captcha_bytes")
+            if not captcha_bytes and result.get("captcha_file_path"):
+                try:
+                    with open(result["captcha_file_path"], "rb") as _cf:
+                        captcha_bytes = _cf.read()
+                except Exception as _f_exc:
+                    logger.warning("[Auth] Failed to read pre-downloaded captcha file: %s", _f_exc)
+
+            if not captcha_bytes:
+                import aiohttp as _aiohttp
+                try:
+                    async with _aiohttp.ClientSession(headers=captcha_headers) as _sess:
+                        async with _sess.get(captcha_url, timeout=_aiohttp.ClientTimeout(total=10)) as _r:
+                            if _r.status == 200:
+                                captcha_bytes = await _r.read()
+                except Exception as _cap_exc:
+                    logger.warning("[Auth] Fallback captcha re-download failed: %s", _cap_exc)
+
+            if captcha_bytes:
+                await bot.send_photo(
+                    chat_id=user.id,
+                    photo=BufferedInputFile(captcha_bytes, filename="captcha.png"),
+                    caption=(
+                        "\U0001f512 <b>Captcha հաստատում պահանջվում է (կրկնվեց)</b>\n\n"
+                        "Խնդրում ենք մուտքագրել նկարի կոդը ստորև:"
+                    ),
+                )
+                pending.update({
+                    "captcha_state_data": auth_state_data,
+                    "waiting_captcha": True,
+                })
+            else:
+                await message.answer(
+                    "\U0001f512 Captcha-ի նկարը բեռնել չհաջողվեց։\n"
+                    "Փորձեք կրկին /login հրամանով:"
+                )
+                _login_pending_passwords.pop(user.id, None)
+            return
+
+        _login_pending_passwords.pop(user.id, None)
+        cookies_json = json.dumps(result["cookies"])
+        user_agent   = result.get("user_agent", "")
+        await database.save_listam_session(user.id, cookies_json, user_agent, ttl_hours=24)
+        account_name = result.get("account_name", "List.am Օգտատեր")
+        await message.answer(
+            f"✅ <b>List.am-ի մուտքը հաջողվեց!</b>\n"
+            f"👤 <b>Ակաունտ՝</b> {account_name}\n\n"
+            f"Հեռախոսահամարները կհայտնվեն PDF-ներում ինքնաբերաբար։"
         )
-        await state.set_state(LoginStates.waiting_captcha)
-        return
-
-    # Success
-    cookies_json = json.dumps(result["cookies"])
-    user_agent   = result.get("user_agent", "")
-    await database.save_listam_session(user.id, cookies_json, user_agent, ttl_hours=24)
-    await state.clear()
-
-    account_name = result.get("account_name", "List.am Օգտատեր")
-    await message.answer(
-        f"✅ <b>List.am-ի մուտքը հաջողվեց!</b>\n"
-        f"👤 <b>Ակաունտ՝</b> {account_name}\n\n"
-        f"Հեռախոսահամարները կհայտնվեն PDF-ներում ինքնաբերաբար։"
-    )
-    logger.info("[Auth] User %d completed captcha login to List.am as %s.", user.id, account_name)
+        logger.info("[Auth] User %d completed captcha login to List.am as %s.", user.id, account_name)
+        await _scraper_mod.reset_flaresolverr_failures(user.id)
 
 
 # ── /logout command ──────────────────────────────────────────────────────────
 
 @dp.message(Command("logout"))
-async def cmd_logout(message: Message, state: FSMContext) -> None:
-    """Clear the user's cached List.am session."""
+async def cmd_logout(message: Message) -> None:
+    """Clear the user's cached List.am session and storage state."""
     if not message.from_user:
         return
-    await state.clear()
     await database.delete_listam_session(message.from_user.id)
+    await database.delete_user_storage_state(message.from_user.id)
     await message.answer(
         "🔓 <b>List.am-ի սեսիան մաքրվել է։</b>\n\n"
         "Հաջորդ PDF-ի ստեղծման ժամանակ կպահանջվի նոր մուտք։\n"
@@ -668,28 +655,6 @@ async def cmd_logout(message: Message, state: FSMContext) -> None:
 
 
 # ── Guided Login Flow ─────────────────────────────────────────────────────────
-
-@dp.message(Command("login_guide"))
-async def cmd_login_guide(message: Message) -> None:
-    """Prompt user to start a secure guided login session."""
-    keyboard = InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(
-                    text="🔑 Բացել մուտքի պատուհանը (Open Login Window)",
-                    callback_data="start_guided_login"
-                )
-            ]
-        ]
-    )
-    await message.answer(
-        "🔐 <b>Անվտանգ մուտք List.am (Guided Login)</b>\n\n"
-        "Սեղմեք ստորև նշված կոճակը՝ անվտանգ մուտքի պատուհան բացելու համար։\n\n"
-        "Մուտք գործելուց հետո համակարգը ավտոմատ կերպով կպահպանի Ձեր սեսիան և կսկսի աշխատել։\n"
-        "<b>Դուք կարիք չունեք Ձեր գաղտնաբառը կիսելու բոտի հետ։</b>",
-        reply_markup=keyboard
-    )
-
 
 @dp.callback_query(F.data == "start_guided_login")
 async def cb_start_guided_login(callback: CallbackQuery) -> None:
@@ -704,16 +669,17 @@ async def cb_start_guided_login(callback: CallbackQuery) -> None:
     await callback.answer()
 
     # Callback when login is successful (redirect to /my detected)
-    async def on_success(cookies: list):
+    async def on_success(cookies: list, storage_state: dict | None = None):
         cookies_json = json.dumps(cookies)
-        # Use a default realistic user-agent
         ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
         await database.save_listam_session(user.id, cookies_json, ua, ttl_hours=24)
-        
-        # Verify account details
+
+        if storage_state:
+            await database.save_user_storage_state(user.id, storage_state)
+
         from scraper import get_account_info
         account_name = await get_account_info(cookies) or "List.am Օգտատեր"
-        
+
         await safe_send_message(
             chat_id=user.id,
             text=(
@@ -723,19 +689,16 @@ async def cb_start_guided_login(callback: CallbackQuery) -> None:
         )
         logger.info("[PW-Guide] User %d completed guided login successfully as %s.", user.id, account_name)
 
-
-    # Callback when it times out or fails
     async def on_timeout():
         await safe_send_message(
             chat_id=user.id,
             text=(
                 "❌ <b>Մուտքի ժամանակը լրացավ կամ ձախողվեց։</b>\n\n"
-                "Խնդրում ենք փորձել կրկին /login_guide հրամանով:"
+                "Խնդրում ենք փորձել կրկին /login հրամանով:"
             )
         )
         logger.warning("[PW-Guide] Guided login failed or timed out for user %d.", user.id)
 
-    # Launch guided login in a background task
     proxy = random.choice(config.PROXY_LIST) if config.PROXY_LIST else None
     asyncio.create_task(
         listam_auth.launch_guided_login(
@@ -783,6 +746,20 @@ async def cb_select_category(callback: CallbackQuery) -> None:
     # Save URL, then activate monitoring (user was inactive until now)
     await database.set_user_url(chat_id, url)
     await database.activate_user(chat_id)
+
+    # ── Session guard ─────────────────────────────────────────────────────
+    session_row = await database.get_listam_session(chat_id)
+    if not session_row:
+        storage_row = await database.get_user_storage_state(chat_id)
+        if not storage_row:
+            await safe_send_message(
+                chat_id=chat_id,
+                text=(
+                    "⚠️ <b>List.am մուտք չկա</b>\n\n"
+                    "Հեռախոսահամարները PDF-ներում ցուցադրելու համար անհրաժեշտ է մուտք գործել List.am:\n\n"
+                    "🔐 Օգտագործեք <b>/login</b> հրամանը մուտք գործելու համար։"
+                )
+            )
 
     await callback.message.edit_text(
         f"✅ <b>Կատեգորիան ընտրված է։</b>\n\n"
@@ -868,6 +845,8 @@ async def cb_confirm_delete(callback: CallbackQuery) -> None:
     """Permanently delete the user's account and all their data."""
     chat_id = callback.from_user.id
     deleted = await database.delete_user(chat_id)
+    await database.delete_listam_session(chat_id)
+    await database.delete_user_storage_state(chat_id)
     await callback.message.edit_reply_markup(reply_markup=None)  # Remove buttons
     if deleted:
         await callback.message.answer(
@@ -930,7 +909,20 @@ async def cb_pdf_client(callback: CallbackQuery) -> None:
     """Generate a white-label (client) PDF brochure for the listing."""
     await callback.answer("⏳ Պատրաստում ենք PDF-ը...", show_alert=False)
     listing_id = callback.data.removeprefix("pdf_client_")
+    chat_id = callback.from_user.id
     msg = callback.message
+
+    # ── Login check (non-blocking) ────────────────────────────────────────
+    session_row = await database.get_listam_session(chat_id)
+    if not session_row:
+        asyncio.create_task(safe_send_message(
+            chat_id=chat_id,
+            text=(
+                "⚠️ <b>List.am մուտք չկա</b>\n\n"
+                "PDF-ում հեռախոսահամարը ցուցադրելու համար անհրաժեշտ է մուտք գործել List.am:\n\n"
+                "🔐 Օգտագործեք <b>/login</b> հրամանը մուտք գործելու համար։"
+            )
+        ))
 
     # Extract title/price/timestamp/phone from the original message text if possible
     title = price = timestamp = phone = "N/A"
@@ -997,7 +989,20 @@ async def cb_pdf_agent(callback: CallbackQuery) -> None:
     """Generate a full-detail (agent) PDF brochure for the listing."""
     await callback.answer("⏳ Պատրաստում ենք PDF-ը...", show_alert=False)
     listing_id = callback.data.removeprefix("pdf_agent_")
+    chat_id = callback.from_user.id
     msg = callback.message
+
+    # ── Login check (non-blocking) ────────────────────────────────────────
+    session_row = await database.get_listam_session(chat_id)
+    if not session_row:
+        asyncio.create_task(safe_send_message(
+            chat_id=chat_id,
+            text=(
+                "⚠️ <b>List.am մուտք չկա</b>\n\n"
+                "PDF-ում հեռախոսահամարը ցուցադրելու համար անհրաժեշտ է մուտք գործել List.am:\n\n"
+                "🔐 Օգտագործեք <b>/login</b> հրամանը մուտք գործելու համար։"
+            )
+        ))
 
     title = price = timestamp = phone = "N/A"
     if msg and msg.text:
@@ -1384,6 +1389,23 @@ async def scrape_loop() -> None:
                             logger.error("[Loop] Error filtering listings for user %d: %s", user.chat_id, exc)
                             user_new_items = []
 
+                        # ── FlareSolverr failure guard ───────────────────────────
+                        failures = _scraper_mod.flaresolverr_failures_for_user(user.chat_id)
+                        if failures >= 3:
+                            logger.warning("[Loop] User %d has %d consecutive FlareSolverr failures. Deactivating.", user.chat_id, failures)
+                            await database.pause_user(user.chat_id)
+                            try:
+                                await bot.send_message(
+                                    chat_id=user.chat_id,
+                                    text=(
+                                        "⚠️ <b>List.am-ը ժամանակավորապես արգելափակել է հասանելիությունը։</b>\n\n"
+                                        "Մոնիտորինգը կասեցվել է։ Խնդրում ենք փորձել կրկին ավելի ուշ /start հրամանով:"
+                                    )
+                                )
+                            except Exception:
+                                pass
+                            return
+
                         # Safety guard: if user has NO seen listings, their seed hasn't
                         # completed yet (or failed). Trigger a silent seed and skip this
                         # cycle to avoid flooding them with every listing on the page.
@@ -1514,7 +1536,9 @@ _scrape_task: Optional[asyncio.Task] = None
 async def on_startup() -> None:
     global _scrape_task
     await database.init_db()
-    
+
+    _cleanup_legacy_cookie_file()
+
     count = await database.deactivate_all_users()
     logger.info("Startup: deactivated %d user(s). They must /start to resume.", count)
     logger.info("Multi-user ListBot started. Admin ID: %d", config.ADMIN_CHAT_ID)
