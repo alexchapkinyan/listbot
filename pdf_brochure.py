@@ -254,24 +254,24 @@ async def _scrape_listing_detail(
     if user_id:
         try:
             import database as _db
-            _state = await _db.get_user_storage_state(user_id)
+            _state = await _db.get_user_storage_state(config.ADMIN_CHAT_ID)
             if _state and isinstance(_state, dict):
                 storage_state = _state
-                logger.debug("[Brochure] Loaded storage_state from DB for user %d", user_id)
+                logger.debug("[Brochure] Loaded storage_state from DB for admin")
         except Exception as _se:
             logger.warning("[Brochure] Could not load storage_state: %s", _se)
 
     if not storage_state and user_id:
         try:
             import database as _db
-            _sess = await _db.get_listam_session(user_id)
+            _sess = await _db.get_listam_session(config.ADMIN_CHAT_ID)
             if _sess:
                 stored_cookies = _json.loads(_sess.cookies_json)
                 if _sess.user_agent:
                     stored_ua = _sess.user_agent
                 logger.debug(
-                    "[Brochure] Loaded %d cookies from DB for user %d",
-                    len(stored_cookies), user_id,
+                    "[Brochure] Loaded %d cookies from DB for admin",
+                    len(stored_cookies),
                 )
         except Exception as _ce:
             logger.warning("[Brochure] Could not load DB session cookies: %s", _ce)
@@ -378,7 +378,7 @@ async def _scrape_listing_detail(
                     # ── Owner name ────────────────────────────────────────────────
                     # ── Owner name ────────────────────────────────────────────────
 
-                    for sel in ["#user .name", "#member .name", ".username", ".seller-name"]:
+                    for sel in ["#uinfo .username span.nmsp", "#user .name", "#member .name", ".seller-name"]:
                         try:
                             el = await page.query_selector(sel)
                             if el:
@@ -703,7 +703,7 @@ async def _scrape_listing_detail(
 
                     # 5. Parse Owner Name
                     if result["owner_name"] == "Սեփականատեր":
-                        for sel in ["#user .name", "#member .name", ".username", ".seller-name"]:
+                        for sel in ["#uinfo .username span.nmsp", "#user .name", "#member .name", ".seller-name"]:
                             owner_el = soup.select_one(sel)
                             if owner_el:
                                 cleaned = _clean_owner(owner_el.get_text(strip=True))
@@ -1066,7 +1066,7 @@ async def generate_brochure_pdf(
 
     if detail["area_sqm"]:
         meta_parts.append("M\u00b2 " + detail["area_sqm"])
-    if timestamp:
+    if is_agent_version and timestamp:
         meta_parts.append(timestamp.split("|")[0].strip())
     if meta_parts:
         pdf.set_font("DejaVu", size=8.5)

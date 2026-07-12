@@ -31,6 +31,33 @@ services:
       - TZ=Asia/Yerevan
       - CAPTCHA_SOLVER=none
 
+  neko:
+    profiles: ["remote-login"]
+    build:
+      context: ./docker/neko
+    container_name: neko
+    restart: unless-stopped
+    shm_size: 2gb
+    cap_add:
+      - SYS_ADMIN
+    ports:
+      - "127.0.0.1:9223:9223"    # CDP — connect_over_cdp via socat proxy (local only)
+      - "127.0.0.1:8080:8080"    # Neko Web UI (local only)
+      - "56000-56100:56000-56100/udp"  # WebRTC media (ICE-lite → 1 port/client)
+    environment:
+      - NEKO_PASSWORD=${NEKO_PASSWORD}
+      - NEKO_PASSWORD_ADMIN=${NEKO_PASSWORD_ADMIN}
+      - NEKO_SCREEN=1280x720@30
+      - NEKO_CHROME_FLAGS=--no-sandbox --disable-gpu --window-size=1280,720
+      - NEKO_WEBRTC_EPR=56000-56100
+      - NEKO_WEBRTC_ICELITE=1
+      - TZ=Asia/Yerevan
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "5"
+
 volumes:
   listbot_data:
     driver: local

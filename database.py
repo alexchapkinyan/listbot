@@ -7,6 +7,7 @@ Tables:
   invite_tokens — single-use invite tokens for new-user onboarding
 """
 
+import json
 import logging
 import secrets
 import string
@@ -724,12 +725,14 @@ async def delete_listam_session(chat_id: int) -> None:
 
 # ── Playwright storage state management ──────────────────────────────────────
 
-async def save_user_storage_state(user_id: int, storage_state: str) -> None:
+async def save_user_storage_state(user_id: int, storage_state: str | dict) -> None:
     """
     Upsert Playwright storage_state JSON for a user.
     The storage_state contains cookies + localStorage required to
     restore an authenticated Playwright browser context.
     """
+    if isinstance(storage_state, dict):
+        storage_state = json.dumps(storage_state)
     async with get_session() as session:
         async with session.begin():
             existing = await session.get(UserSessionState, user_id)
