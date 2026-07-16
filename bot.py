@@ -21,10 +21,13 @@ Category URL map (www.list.am/category/<code>):
 import asyncio
 import json
 import logging
+import os
 import random
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Optional
+
+import docker as _docker
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
@@ -37,6 +40,8 @@ from aiogram.types import (
     InlineKeyboardMarkup,
     InlineKeyboardButton,
     BufferedInputFile,
+    FSInputFile,
+    InputMediaPhoto,
     TelegramObject,
 )
 from aiogram.exceptions import TelegramForbiddenError
@@ -54,6 +59,19 @@ logger = logging.getLogger(__name__)
 
 _start_time: float = time.time()
 _admin_session_alerted: bool = False   # one-shot flag: reset on successful login
+_docker_client: _docker.DockerClient | None = None
+
+
+def _get_docker_client() -> _docker.DockerClient | None:
+    """Lazily connect to the Docker daemon; return None on failure."""
+    global _docker_client
+    if _docker_client is None:
+        try:
+            _docker_client = _docker.from_env()
+        except Exception as e:
+            logger.error("[Docker] Failed to connect to Docker daemon: %s", e)
+            return None
+    return _docker_client
 
 bot = Bot(
     token=config.TELEGRAM_BOT_TOKEN,
@@ -157,17 +175,25 @@ def _build_deal_keyboard(prop: str) -> InlineKeyboardMarkup:
 
 
 def _build_pdf_keyboard(listing_id: str) -> InlineKeyboardMarkup:
-    """Inline keyboard attached to every listing alert with PDF generation options."""
-    return InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(
-            text="📄 PDF (Հաճախորդ)",
-            callback_data=f"pdf_client_{listing_id}",
-        ),
-        InlineKeyboardButton(
-            text="📋 PDF (Գործակալ)",
-            callback_data=f"pdf_agent_{listing_id}",
-        ),
-    ]])
+    """Inline keyboard attached to every listing alert with PDF + Save options."""
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(
+                text="📄 PDF (Հաճախորդ)",
+                callback_data=f"pdf_client_{listing_id}",
+            ),
+            InlineKeyboardButton(
+                text="📋 PDF (Գործակալ)",
+                callback_data=f"pdf_agent_{listing_id}",
+            ),
+        ],
+        [
+            InlineKeyboardButton(
+                text="💾 Պահպանել",
+                callback_data=f"save_{listing_id}",
+            ),
+        ],
+    ])
 
 
 async def safe_send_message(chat_id: int, text: str, **kwargs) -> bool:
@@ -357,23 +383,6 @@ async def cmd_start(message: Message, command: CommandObject) -> None:
     logger.info("User %d (%s) started the bot (token=%r).", user.id, user.username, token_arg or None)
 
 
-# ── /logout command ──────────────────────────────────────────────────────────
-
-@dp.message(Command("logout"))
-async def cmd_logout(message: Message) -> None:
-    """Clear the user's cached List.am session and storage state."""
-    if not message.from_user:
-        return
-    await database.delete_listam_session(message.from_user.id)
-    await database.delete_user_storage_state(message.from_user.id)
-    await message.answer(
-        "🔓 <b>List.am-ի սեսիան մաքրվել է։</b>\n\n"
-        "Հաջորդ PDF-ի ստեղծման ժամանակ կպահանջվի նոր մուտք։\n"
-        "Ուղարկեք /start՝ կրկին մուտք գործելու համար։"
-    )
-    logger.info("[Auth] User %d logged out of List.am.", message.from_user.id)
-
-
 # ── Guided Login Flow ─────────────────────────────────────────────────────────
 
 @dp.message(Command("login_guide"))
@@ -413,6 +422,51 @@ async def cb_start_guided_login(callback: CallbackQuery) -> None:
     )
     await callback.answer()
 
+    # ── Start neko container (idempotent) ────────────────────────────
+    _dc = _get_docker_client()
+    if _dc is not None:
+        try:
+            neko_ctn = await asyncio.to_thread(_dc.containers.get, "neko")
+            if neko_ctn.status != "running":
+                logger.info("[Login] Starting neko container (status=%s)...", neko_ctn.status)
+                await asyncio.to_thread(neko_ctn.start)
+        except _docker.errors.NotFound:
+            logger.info("[Login] neko container not found — creating via compose...")
+            proc = await asyncio.create_subprocess_exec(
+                "docker", "compose", "--profile", "remote-login", "up", "-d", "neko",
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            )
+            await proc.communicate()
+    else:
+        logger.warning("[Login] Docker unavailable — skipping neko start, relying on CDP timeout fallback.")
+
+    # ── Wait for CDP port to become reachable (up to ~16s) ───────────
+    for _ in range(8):
+        try:
+            _, writer = await asyncio.wait_for(
+                asyncio.open_connection("neko", 9223), timeout=2
+            )
+            writer.close()
+            break
+        except (OSError, asyncio.TimeoutError):
+            await asyncio.sleep(2)
+    else:
+        logger.warning("[Login] neko CDP port 9223 not reachable after 16s — proceeding anyway")
+
+    async def _stop_neko():
+        """Stop the neko container; log but don't crash on failure."""
+        _dc = _get_docker_client()
+        if _dc is None:
+            logger.warning("[Login] Docker unavailable — cannot stop neko.")
+            return
+        try:
+            ctn = await asyncio.to_thread(_dc.containers.get, "neko")
+            if ctn.status == "running":
+                await asyncio.to_thread(ctn.stop, timeout=10)
+                logger.info("[Login] neko container stopped.")
+        except Exception as _stop_err:
+            logger.critical("[Login] Failed to stop neko container: %s", _stop_err)
+
     # Callback when login is successful (redirect to /my detected)
     async def on_success(cookies: list, storage_state: dict | None = None):
         global _admin_session_alerted
@@ -437,6 +491,8 @@ async def cb_start_guided_login(callback: CallbackQuery) -> None:
         )
         logger.info("[PW-Guide] User %d completed guided login successfully as %s.", user.id, account_name)
 
+        await _stop_neko()
+
     async def on_timeout():
         await safe_send_message(
             chat_id=user.id,
@@ -446,6 +502,8 @@ async def cb_start_guided_login(callback: CallbackQuery) -> None:
             )
         )
         logger.warning("[PW-Guide] Guided login failed or timed out for user %d.", user.id)
+
+        await _stop_neko()
 
     asyncio.create_task(
         remote_login.start_remote_login(
@@ -496,14 +554,18 @@ async def cb_select_category(callback: CallbackQuery) -> None:
     # ── Admin-session guard ───────────────────────────────────────────────
     admin_sess = await database.get_listam_session(config.ADMIN_CHAT_ID)
     if not admin_sess:
-        await safe_send_message(
-            chat_id=chat_id,
-            text=(
+        if callback.from_user.id == config.ADMIN_CHAT_ID:
+            msg = (
+                "⚠️ <b>Ձեր List.am սեսիան ավարտվել է կամ բացակայում է։</b>\n\n"
+                "Խնդրում ենք մուտք գործել <b>/login_guide</b> հրամանով։"
+            )
+        else:
+            msg = (
                 "⏳ <b>Ժամանակավոր անհասանելի է</b>\n\n"
                 "Հեռախոսահամարների ցուցադրումը PDF-ներում այս պահին հասանելի չէ։\n"
                 "Խնդրում ենք փորձել մի փոքր ուշ։"
             )
-        )
+        await safe_send_message(chat_id=chat_id, text=msg)
 
     await callback.message.edit_text(
         f"✅ <b>Կատեգորիան ընտրված է։</b>\n\n"
@@ -515,7 +577,11 @@ async def cb_select_category(callback: CallbackQuery) -> None:
         "  /start — Փոխել կատեգորիան\n"
         "  /stop — Ժամ. դադարեցնել ծանուցումները\n"
         "  /status — Ձեր վիճակագրությունը\n"
-        "  /delete — Ջնջել հաշիվը"
+        "  /delete — Ջնջել հաշիվը\n"
+        "  /saved — Դիտել պահպանված հայտարարությունները\n"
+        "  /search — Փնտրել պահպանվածների մեջ\n"
+        "  /reset — Մաքրել պատմությունը և սկսել նոր հաշվարկից\n"
+        "  /set_url — Փոփոխել հետևվող URL-ը (առաջադեմ)"
     )
     await callback.answer()
 
@@ -648,6 +714,32 @@ def _generate_pdf_filename(full_address: str, area_sqm: str, title: str, version
     return f"{sanitized}.pdf"
 
 
+async def _parse_listing_from_message(msg, user_id: int, listing_id: str) -> dict:
+    """Parse title/price/timestamp/phone from alert message text + DB seen_listing."""
+    result = {"title": "N/A", "price": "N/A", "timestamp": "N/A", "phone": "", "scraped_data": {}}
+    if msg and msg.text:
+        for line in msg.text.splitlines():
+            if "Վերնագիր:" in line:
+                result["title"] = line.split(":", 1)[-1].strip()
+            elif "Գին:" in line:
+                result["price"] = line.split(":", 1)[-1].strip()
+            elif "Տեղադրված:" in line:
+                result["timestamp"] = line.split(":", 1)[-1].strip()
+            elif "Հեռ.:" in line:
+                result["phone"] = line.split(":", 1)[-1].strip()
+    seen_item = await database.get_seen_listing(user_id, listing_id)
+    if seen_item:
+        result["scraped_data"] = {
+            "title": seen_item.title,
+            "price": seen_item.price,
+            "link": seen_item.link,
+            "image_url": seen_item.image_url,
+            "timestamp": seen_item.timestamp_str,
+            "phone": seen_item.phone or "",
+        }
+    return result
+
+
 @dp.callback_query(F.data.startswith("pdf_client_"))
 async def cb_pdf_client(callback: CallbackQuery) -> None:
     """Generate a white-label (client) PDF brochure for the listing."""
@@ -659,39 +751,25 @@ async def cb_pdf_client(callback: CallbackQuery) -> None:
     # ── Admin-session check (non-blocking) ────────────────────────────────
     admin_sess = await database.get_listam_session(config.ADMIN_CHAT_ID)
     if not admin_sess:
-        asyncio.create_task(safe_send_message(
-            chat_id=chat_id,
-            text=(
+        if callback.from_user.id == config.ADMIN_CHAT_ID:
+            msg_text = (
+                "⚠️ <b>Ձեր List.am սեսիան ավարտվել է կամ բացակայում է։</b>\n\n"
+                "Խնդրում ենք մուտք գործել <b>/login_guide</b> հրամանով։"
+            )
+        else:
+            msg_text = (
                 "⏳ <b>Ժամանակավոր անհասանելի է</b>\n\n"
                 "Հեռախոսահամարի ցուցադրումը PDF-ում այս պահին հասանելի չէ։\n"
                 "Խնդրում ենք փորձել մի փոքր ուշ։"
             )
-        ))
+        asyncio.create_task(safe_send_message(chat_id=chat_id, text=msg_text))
 
-    # Extract title/price/timestamp/phone from the original message text if possible
-    title = price = timestamp = phone = "N/A"
-    if msg and msg.text:
-        for line in msg.text.splitlines():
-            if "Վերնագիր:" in line:
-                title = line.split(":", 1)[-1].strip()
-            elif "Գին:" in line:
-                price = line.split(":", 1)[-1].strip()
-            elif "Տեղադրված:" in line:
-                timestamp = line.split(":", 1)[-1].strip()
-            elif "Հեռ.:" in line:
-                phone = line.split(":", 1)[-1].strip()
-
-    seen_item = await database.get_seen_listing(callback.from_user.id, listing_id)
-    scraped_data = {}
-    if seen_item:
-        scraped_data = {
-            "title": seen_item.title,
-            "price": seen_item.price,
-            "link": seen_item.link,
-            "image_url": seen_item.image_url,
-            "timestamp": seen_item.timestamp_str,
-            "phone": seen_item.phone or "",
-        }
+    parsed = await _parse_listing_from_message(msg, callback.from_user.id, listing_id)
+    title = parsed["title"]
+    price = parsed["price"]
+    timestamp = parsed["timestamp"]
+    phone = parsed["phone"]
+    scraped_data = parsed["scraped_data"]
 
     status_msg = await bot.send_message(
         chat_id=callback.from_user.id,
@@ -739,38 +817,25 @@ async def cb_pdf_agent(callback: CallbackQuery) -> None:
     # ── Admin-session check (non-blocking) ────────────────────────────────
     admin_sess = await database.get_listam_session(config.ADMIN_CHAT_ID)
     if not admin_sess:
-        asyncio.create_task(safe_send_message(
-            chat_id=chat_id,
-            text=(
+        if callback.from_user.id == config.ADMIN_CHAT_ID:
+            msg_text = (
+                "⚠️ <b>Ձեր List.am սեսիան ավարտվել է կամ բացակայում է։</b>\n\n"
+                "Խնդրում ենք մուտք գործել <b>/login_guide</b> հրամանով։"
+            )
+        else:
+            msg_text = (
                 "⏳ <b>Ժամանակավոր անհասանելի է</b>\n\n"
                 "Հեռախոսահամարի ցուցադրումը PDF-ում այս պահին հասանելի չէ։\n"
                 "Խնդրում ենք փորձել մի փոքր ուշ։"
             )
-        ))
+        asyncio.create_task(safe_send_message(chat_id=chat_id, text=msg_text))
 
-    title = price = timestamp = phone = "N/A"
-    if msg and msg.text:
-        for line in msg.text.splitlines():
-            if "Վերնագիր:" in line:
-                title = line.split(":", 1)[-1].strip()
-            elif "Գին:" in line:
-                price = line.split(":", 1)[-1].strip()
-            elif "Տեղադրված:" in line:
-                timestamp = line.split(":", 1)[-1].strip()
-            elif "Հեռ.:" in line:
-                phone = line.split(":", 1)[-1].strip()
-
-    seen_item = await database.get_seen_listing(callback.from_user.id, listing_id)
-    scraped_data = {}
-    if seen_item:
-        scraped_data = {
-            "title": seen_item.title,
-            "price": seen_item.price,
-            "link": seen_item.link,
-            "image_url": seen_item.image_url,
-            "timestamp": seen_item.timestamp_str,
-            "phone": seen_item.phone or "",
-        }
+    parsed = await _parse_listing_from_message(msg, callback.from_user.id, listing_id)
+    title = parsed["title"]
+    price = parsed["price"]
+    timestamp = parsed["timestamp"]
+    phone = parsed["phone"]
+    scraped_data = parsed["scraped_data"]
 
     status_msg = await bot.send_message(
         chat_id=callback.from_user.id,
@@ -805,6 +870,335 @@ async def cb_pdf_agent(callback: CallbackQuery) -> None:
             await bot.delete_message(chat_id=callback.from_user.id, message_id=status_msg.message_id)
         except Exception:
             pass
+
+
+# ── Saved listings / in-memory pending-note state ──────────────────────────────
+
+_pending_notes: dict[int, tuple[int, datetime]] = {}  # user_id -> (saved_listing_id, requested_at)
+_search_cache: dict[int, list] = {}  # user_id -> list[SavedListing] for /search pagination
+
+
+_NOTE_TIMEOUT_MINUTES = 5
+
+
+@dp.callback_query(F.data.startswith("save_"))
+async def cb_save_listing(callback: CallbackQuery) -> None:
+    """Save a listing snapshot from the alert's seen_listing DB record."""
+    listing_id = callback.data.removeprefix("save_")
+    user_id = callback.from_user.id
+    msg = callback.message
+
+    seen = await database.get_seen_listing(user_id, listing_id)
+    if not seen:
+        await callback.answer("❌ Հայտարարությունը չի գտնվել", show_alert=True)
+        return
+
+    parsed = await _parse_listing_from_message(msg, user_id, listing_id)
+    scraped = parsed["scraped_data"]
+
+    snapshot = {
+        "title":         parsed["title"],
+        "price":         parsed["price"],
+        "full_address":  "N/A",
+        "owner_name":    "Սեփականատեր",
+        "phone":         parsed["phone"] if parsed["phone"] != "N/A" else scraped.get("phone", ""),
+        "timestamp":     parsed["timestamp"],
+        "description":   "",
+        "spec_groups":   [],
+        "gallery_urls":  [scraped.get("image_url")] if scraped.get("image_url") else [],
+    }
+
+    row = await database.save_listing(user_id, listing_id, snapshot)
+
+    new_kb = InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="📄 PDF (Հաճախորդ)", callback_data=f"pdf_client_{listing_id}"),
+            InlineKeyboardButton(text="📋 PDF (Գործակալ)", callback_data=f"pdf_agent_{listing_id}"),
+        ],
+        [
+            InlineKeyboardButton(text="✅ Պահպանված է", callback_data="noop"),
+            InlineKeyboardButton(text="✏️ Նշում", callback_data=f"note_{row.id}"),
+        ],
+    ])
+
+    try:
+        await callback.message.edit_reply_markup(reply_markup=new_kb)
+    except Exception:
+        pass
+    await callback.answer("✅ Պահպանվեց!", show_alert=False)
+
+
+@dp.callback_query(F.data.startswith("note_"))
+async def cb_ask_note(callback: CallbackQuery) -> None:
+    """Prompt the user to reply with a note for this saved listing."""
+    saved_id_str = callback.data.removeprefix("note_")
+    try:
+        saved_id = int(saved_id_str)
+    except ValueError:
+        await callback.answer("❌ Սխալ հղում", show_alert=True)
+        return
+
+    user_id = callback.from_user.id
+    _pending_notes[user_id] = (saved_id, datetime.now(timezone.utc))
+    await callback.message.answer(
+        "✏️ Խնդրում եմ գրեք Ձեր նշումը այս հայտարարության համար "
+        "(պարզապես ուղարկեք տեքստը որպես պատասխան այս հաղորդագրությանը):"
+    )
+    await callback.answer()
+
+
+@dp.message(F.text & ~F.text.startswith("/"))
+async def handle_saved_listing_note(message: Message) -> None:
+    """Catch replies that provide a note for a previously saved listing."""
+    if not message.from_user:
+        return
+    user_id = message.from_user.id
+    entry = _pending_notes.pop(user_id, None)
+    if entry is None:
+        return
+
+    saved_id, requested_at = entry
+    if datetime.now(timezone.utc) - requested_at > timedelta(minutes=_NOTE_TIMEOUT_MINUTES):
+        logger.debug("[Note] Stale note request for user %d expired — ignored.", user_id)
+        return  # let the message fall through (not consumed as a note)
+
+    note_text = (message.text or "").strip()
+    if not note_text:
+        await message.reply("❌ Նշումը չի կարող դատարկ լինել:")
+        _pending_notes[user_id] = (saved_id, datetime.now(timezone.utc))  # re-arm with fresh timeout
+        return
+
+    ok = await database.update_saved_listing_note(user_id, saved_id, note_text)
+    if ok:
+        await message.reply("✅ Նշումը պահպանվեց!")
+    else:
+        await message.reply("❌ Նշումը պահպանել չհաջողվեց (հայտարարությունը չի գտնվել):")
+
+
+@dp.callback_query(F.data == "noop")
+async def cb_noop(callback: CallbackQuery) -> None:
+    """No-op for disabled buttons."""
+    await callback.answer()
+
+
+# ── Saved-listing card rendering ───────────────────────────────────────────────
+
+def _parse_image_paths(listing) -> list[str]:
+    """Parse the image_paths JSON column and return paths that still exist on disk."""
+    if not listing.image_paths:
+        return []
+    try:
+        paths = json.loads(listing.image_paths)
+        return [p for p in paths if os.path.exists(p)]
+    except Exception:
+        return []
+
+
+def _render_saved_listing_card(
+    listing,
+    index: int,
+    total: int,
+    context: str,
+    offset: int,
+) -> tuple[str, InlineKeyboardMarkup, str | None]:
+    """Build caption, keyboard, and optional photo path for a saved listing card."""
+    parts = [f"📌 <b>{listing.title or 'N/A'}</b>"]
+    parts.append(f"🔗 https://www.list.am/item/{listing.listing_id}")
+    if listing.timestamp:
+        parts.append(f"🕐 {listing.timestamp}")
+    parts.append(f"💰 <b>Գին:</b> {listing.price or 'N/A'}")
+    if listing.full_address and listing.full_address != "N/A":
+        parts.append(f"📍 <b>Հասցե:</b> {listing.full_address}")
+    if listing.phone:
+        parts.append(f"📞 <b>Հեռ.:</b> {listing.phone}")
+    if listing.note:
+        parts.append(f"✏️ <b>Նշում:</b> {listing.note}")
+    parts.append(f"\n—— {index + 1} / {total} ——")
+    caption = "\n".join(parts)
+
+    paths = _parse_image_paths(listing)
+    photo_path = paths[0] if paths else None
+
+    kb_buttons = []
+    row_prev_next = []
+    if offset > 0:
+        row_prev_next.append(InlineKeyboardButton(text="⬅️ Նախորդ", callback_data=f"{context}_page_{offset - 1}"))
+    if offset < total - 1:
+        row_prev_next.append(InlineKeyboardButton(text="➡️ Հաջորդ", callback_data=f"{context}_page_{offset + 1}"))
+    if row_prev_next:
+        kb_buttons.append(row_prev_next)
+    kb_buttons.append([InlineKeyboardButton(text="🗑 Ջնջել", callback_data=f"del_{context}_{listing.id}_{offset}")])
+
+    return caption, InlineKeyboardMarkup(inline_keyboard=kb_buttons), photo_path
+
+
+async def _send_listing_card(chat_id: int, caption: str, kb: InlineKeyboardMarkup, photo_path: str | None):
+    """Send a listing card as a photo (if available) or as a text message."""
+    if photo_path:
+        try:
+            return await bot.send_photo(chat_id, photo=FSInputFile(photo_path), caption=caption, reply_markup=kb)
+        except Exception:
+            pass
+    return await bot.send_message(chat_id, text=caption, parse_mode="HTML", reply_markup=kb)
+
+
+async def _update_listing_message(msg, caption: str, kb: InlineKeyboardMarkup, photo_path: str | None):
+    """Edit an existing listing card message, handling both photo and text messages."""
+    if photo_path:
+        try:
+            media = InputMediaPhoto(media=FSInputFile(photo_path), caption=caption, parse_mode="HTML")
+            await msg.edit_media(media, reply_markup=kb)
+            return
+        except Exception:
+            pass
+    try:
+        await msg.edit_caption(caption=caption, reply_markup=kb)
+    except Exception:
+        await msg.edit_text(caption, parse_mode="HTML", reply_markup=kb)
+
+
+# ── /saved command ──────────────────────────────────────────────────────────────
+
+@dp.message(Command("saved"))
+async def cmd_saved(message: Message) -> None:
+    """Browse saved listings, one per page, newest first."""
+    if not message.from_user:
+        return
+    user_id = message.from_user.id
+    total = await database.count_saved_listings(user_id)
+    if total == 0:
+        await message.answer("📭 Դեռ ոչ մի պահպանված հայտարարություն չունեք:")
+        return
+    listings = await database.list_saved_listings(user_id, offset=0, limit=1)
+    caption, kb, photo_path = _render_saved_listing_card(listings[0], 0, total, "saved", 0)
+    await _send_listing_card(message.chat.id, caption, kb, photo_path)
+
+
+@dp.callback_query(F.data.startswith("saved_page_"))
+async def cb_saved_page(callback: CallbackQuery) -> None:
+    """Navigate pages in /saved results."""
+    offset_str = callback.data.removeprefix("saved_page_")
+    try:
+        offset = int(offset_str)
+    except ValueError:
+        await callback.answer()
+        return
+    user_id = callback.from_user.id
+    total = await database.count_saved_listings(user_id)
+    if offset < 0 or offset >= total:
+        await callback.answer("❌ Սխալ էջ", show_alert=True)
+        return
+    listings = await database.list_saved_listings(user_id, offset=offset, limit=1)
+    caption, kb, photo_path = _render_saved_listing_card(listings[0], offset, total, "saved", offset)
+    await _update_listing_message(callback.message, caption, kb, photo_path)
+    await callback.answer()
+
+
+# ── /search command ───────────────────────────────────────────────────────────────
+
+@dp.message(Command("search"))
+async def cmd_search(message: Message, command: CommandObject) -> None:
+    """Search saved listings by title or address and browse results."""
+    if not message.from_user:
+        return
+    query = (command.args or "").strip()
+    if not query:
+        await message.answer(
+            "📝 <b>Օգտագործեք՝</b>\n"
+            "<code>/search &lt;բառ&gt;</code>\n\n"
+            "Օրինակ՝ <code>/search Կենտրոն</code>"
+        )
+        return
+    user_id = message.from_user.id
+    results = await database.search_saved_listings(user_id, query)
+    if not results:
+        await message.answer(f"🔍 <b>«{query}»</b> — ոչինչ չի գտնվել:")
+        return
+    _search_cache[user_id] = results
+    caption, kb, photo_path = _render_saved_listing_card(results[0], 0, len(results), "search", 0)
+    await _send_listing_card(message.chat.id, caption, kb, photo_path)
+
+
+@dp.callback_query(F.data.startswith("search_page_"))
+async def cb_search_page(callback: CallbackQuery) -> None:
+    """Navigate pages in /search results."""
+    offset_str = callback.data.removeprefix("search_page_")
+    try:
+        offset = int(offset_str)
+    except ValueError:
+        await callback.answer()
+        return
+    user_id = callback.from_user.id
+    results = _search_cache.get(user_id)
+    if not results or offset < 0 or offset >= len(results):
+        await callback.answer("❌ Արդյունքները ժամկետանց են, խնդրում ենք կրկին որոնել:", show_alert=True)
+        return
+    listing = results[offset]
+    caption, kb, photo_path = _render_saved_listing_card(listing, offset, len(results), "search", offset)
+    await _update_listing_message(callback.message, caption, kb, photo_path)
+    await callback.answer()
+
+
+# ── Delete from saved / search ─────────────────────────────────────────────────
+
+@dp.callback_query(F.data.startswith("del_saved_"))
+async def cb_del_saved(callback: CallbackQuery) -> None:
+    """Delete a listing from /saved pagination and advance to the next card."""
+    parts = callback.data.split("_")
+    if len(parts) < 4:
+        return
+    try:
+        pk_id = int(parts[2])
+        offset = int(parts[3])
+    except ValueError:
+        await callback.answer()
+        return
+    user_id = callback.from_user.id
+    ok = await database.delete_saved_listing(user_id, pk_id)
+    if not ok:
+        await callback.answer("❌ Չի գտնվել", show_alert=True)
+        return
+    total = await database.count_saved_listings(user_id)
+    if total == 0:
+        await callback.message.edit_text("🗑 Բոլոր պահպանվածները ջնջված են:")
+        await callback.answer("✅ Ջնջվեց!")
+        return
+    new_offset = min(offset, total - 1)
+    listings = await database.list_saved_listings(user_id, offset=new_offset, limit=1)
+    caption, kb, photo_path = _render_saved_listing_card(listings[0], new_offset, total, "saved", new_offset)
+    await _update_listing_message(callback.message, caption, kb, photo_path)
+    await callback.answer("✅ Ջնջվեց!")
+
+
+@dp.callback_query(F.data.startswith("del_search_"))
+async def cb_del_search(callback: CallbackQuery) -> None:
+    """Delete a listing from /search results and show the next result."""
+    parts = callback.data.split("_")
+    if len(parts) < 4:
+        return
+    try:
+        pk_id = int(parts[2])
+        offset = int(parts[3])
+    except ValueError:
+        await callback.answer()
+        return
+    user_id = callback.from_user.id
+    ok = await database.delete_saved_listing(user_id, pk_id)
+    if not ok:
+        await callback.answer("❌ Չի գտնվել", show_alert=True)
+        return
+    cached = _search_cache.get(user_id, [])
+    cached = [r for r in cached if r.id != pk_id]
+    if cached:
+        _search_cache[user_id] = cached
+        new_offset = min(offset, len(cached) - 1)
+        listing = cached[new_offset]
+        caption, kb, photo_path = _render_saved_listing_card(listing, new_offset, len(cached), "search", new_offset)
+        await _update_listing_message(callback.message, caption, kb, photo_path)
+    else:
+        _search_cache.pop(user_id, None)
+        await callback.message.edit_text("🗑 Որոնման արդյունքում այլևս ոչինչ չկա:")
+    await callback.answer("✅ Ջնջվեց!")
 
 
 @dp.message(Command("status"))

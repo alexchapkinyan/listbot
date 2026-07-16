@@ -20,7 +20,7 @@ from bs4 import BeautifulSoup
 from curl_cffi.requests import AsyncSession
 
 import config
-from scraper import _scrape_flaresolverr, _fetch_phone_for_listing, _is_session_corruption_error, _handle_session_corruption, _safe_close_playwright
+from scraper import _scrape_flaresolverr, _fetch_phone_for_listing, _safe_close_playwright
 
 logger = logging.getLogger(__name__)
 
@@ -599,8 +599,6 @@ async def _scrape_listing_detail(
                     )
 
                 except Exception as inner_exc:
-                    if _is_session_corruption_error(inner_exc):
-                        await _handle_session_corruption(user_id)
                     logger.error(
                         "[Brochure] Playwright page error for %s (attempt %d): %s",
                         listing_id, attempt, inner_exc, exc_info=True,
@@ -609,8 +607,6 @@ async def _scrape_listing_detail(
                     await _safe_close_playwright(context, browser)
 
         except Exception as exc:
-            if _is_session_corruption_error(exc):
-                await _handle_session_corruption(user_id)
             logger.error(
                 "[Brochure] Playwright launch failed for %s (attempt %d): %s",
                 listing_id, attempt, exc, exc_info=True,

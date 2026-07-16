@@ -8,6 +8,7 @@ services:
     volumes:
       # Named volume — Docker manages storage, avoids macOS Desktop permission issues
       - listbot_data:/app/data
+      - /var/run/docker.sock:/var/run/docker.sock
     environment:
       - DATABASE_URL=sqlite+aiosqlite:////app/data/listbot.db
       - FLARESOLVERR_URL=http://flaresolverr:8191/v1

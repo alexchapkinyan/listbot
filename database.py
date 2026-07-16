@@ -2,9 +2,10 @@
 database.py — Async SQLAlchemy ORM layer (multi-user schema).
 
 Tables:
-  users         — one row per registered user; holds target_url per user
-  seen_listings — per-user deduplication: (chat_id, listing_id) unique pair
-  invite_tokens — single-use invite tokens for new-user onboarding
+  users               — one row per registered user; holds target_url per user
+  seen_listings       — per-user deduplication: (chat_id, listing_id) unique pair
+  invite_tokens       — single-use invite tokens for new-user onboarding
+  saved_listings      — agent's permanently saved listing snapshots with images
 """
 
 import json
@@ -132,6 +133,34 @@ class UserSessionState(Base):
     created_at    = Column(DateTime,   default=lambda: datetime.now(timezone.utc))
 
 
+class SavedListing(Base):
+    """
+    Agent's permanently saved listing snapshot.
+    Stores scraped detail data and local paths to downloaded images
+    so the listing info survives even if the original list.am page is deleted.
+    """
+    __tablename__ = "saved_listings"
+
+    id           = Column(Integer,    primary_key=True, autoincrement=True)
+    user_id      = Column(BigInteger, nullable=False, index=True)
+    listing_id   = Column(String(64), nullable=False)
+    title        = Column(Text,       nullable=True)
+    price        = Column(String(128),nullable=True)
+    full_address = Column(Text,       nullable=True)
+    owner_name   = Column(String(256),nullable=True)
+    phone        = Column(String(128),nullable=True)
+    description  = Column(Text,       nullable=True)
+    spec_groups  = Column(Text,       nullable=True)   # JSON-serialized list
+    image_paths  = Column(Text,       nullable=False)  # JSON list of local file paths
+    note         = Column(Text,       nullable=True)
+    timestamp    = Column(Text,       nullable=True)
+    saved_at     = Column(DateTime,   default=lambda: datetime.now(timezone.utc))
+
+    __table_args__ = (
+        UniqueConstraint("user_id", "listing_id", name="uq_user_saved_listing"),
+    )
+
+
 # ── Engine & Session factory ──────────────────────────────────────────────────
 
 engine   = None
@@ -181,6 +210,16 @@ async def init_db() -> None:
                 )
             )
             logger.info("DB migration: added phone column to seen_listings.")
+        except Exception:
+            pass
+
+        try:
+            await conn.execute(
+                __import__("sqlalchemy", fromlist=["text"]).text(
+                    "ALTER TABLE saved_listings ADD COLUMN timestamp TEXT"
+                )
+            )
+            logger.info("DB migration: added timestamp column to saved_listings.")
         except Exception:
             pass
 
@@ -764,3 +803,205 @@ async def delete_user_storage_state(user_id: int) -> None:
             if row:
                 await session.delete(row)
     logger.debug("[DB] Deleted storage state for user %d.", user_id)
+
+
+# ── Saved listing image helper ─────────────────────────────────────────────────
+
+def _get_saved_images_dir() -> str:
+    """Return absolute path to the saved_images directory (project-root/saved_images)."""
+    d = config.BASE_DIR / "saved_images"
+    d.mkdir(parents=True, exist_ok=True)
+    return str(d)
+
+
+async def _download_and_store_images(listing_id: str, gallery_urls: list[str]) -> list[str]:
+    """
+    Download each image URL and save to disk under saved_images/<listing_id>/<idx>.jpg.
+    Returns list of absolute paths that were successfully saved.
+    Skips failures per-image without crashing the batch.
+    """
+    import os as _os
+    import aiohttp as _aiohttp
+
+    base = _get_saved_images_dir()
+    listing_dir = _os.path.join(base, listing_id)
+    _os.makedirs(listing_dir, exist_ok=True)
+
+    saved: list[str] = []
+    async with _aiohttp.ClientSession() as sess:
+        for idx, url in enumerate(gallery_urls):
+            if not url:
+                continue
+            try:
+                async with sess.get(url, timeout=_aiohttp.ClientTimeout(total=15)) as resp:
+                    if resp.status != 200:
+                        logger.debug("[SavedImages] Download failed for %s (status %d)", url, resp.status)
+                        continue
+                    data = await resp.read()
+                    if not data:
+                        continue
+                    ext = ".jpg"
+                    path = _os.path.join(listing_dir, f"{idx}{ext}")
+                    with open(path, "wb") as f:
+                        f.write(data)
+                    saved.append(path)
+                    logger.debug("[SavedImages] Saved %s -> %s (%d bytes)", url, path, len(data))
+            except Exception as e:
+                logger.debug("[SavedImages] Download error for %s: %s", url, e)
+    logger.info("[SavedImages] Stored %d/%d images for listing %s", len(saved), len(gallery_urls), listing_id)
+    return saved
+
+
+async def _remove_listing_images(listing_id: str) -> None:
+    """Remove the entire image directory for a listing from disk."""
+    import shutil as _shutil
+    import os as _os
+    path = _os.path.join(_get_saved_images_dir(), listing_id)
+    if _os.path.isdir(path):
+        _shutil.rmtree(path)
+        logger.debug("[SavedImages] Removed image directory %s", path)
+
+
+# ── Saved listing CRUD ─────────────────────────────────────────────────────────
+
+async def save_listing(user_id: int, listing_id: str, snapshot: dict) -> SavedListing:
+    """
+    Save (or update) a listing snapshot for an agent.
+    Downloads images from snapshot['gallery_urls'] to local disk,
+    stores the resulting local paths in the DB, not the original URLs.
+    Returns the SavedListing ORM instance.
+    """
+    import json as _json
+
+    gallery_urls = snapshot.get("gallery_urls") or []
+    image_paths = await _download_and_store_images(listing_id, gallery_urls)
+    image_paths_json = _json.dumps(image_paths)
+
+    spec_groups_json = None
+    if snapshot.get("spec_groups"):
+        spec_groups_json = _json.dumps(snapshot["spec_groups"], ensure_ascii=False)
+
+    async with get_session() as session:
+        async with session.begin():
+            existing = await session.execute(
+                select(SavedListing).where(
+                    SavedListing.user_id == user_id,
+                    SavedListing.listing_id == listing_id,
+                ).limit(1)
+            )
+            row = existing.scalar_one_or_none()
+            if row:
+                row.title        = snapshot.get("title")
+                row.price        = snapshot.get("price")
+                row.full_address = snapshot.get("full_address")
+                row.owner_name   = snapshot.get("owner_name")
+                row.phone        = snapshot.get("phone")
+                row.description  = snapshot.get("description")
+                row.spec_groups  = spec_groups_json
+                row.image_paths  = image_paths_json
+                row.timestamp    = snapshot.get("timestamp")
+                row.saved_at     = datetime.now(timezone.utc)
+                logger.info("[DB] Updated saved listing %s for user %d", listing_id, user_id)
+            else:
+                row = SavedListing(
+                    user_id      = user_id,
+                    listing_id   = listing_id,
+                    title        = snapshot.get("title"),
+                    price        = snapshot.get("price"),
+                    full_address = snapshot.get("full_address"),
+                    owner_name   = snapshot.get("owner_name"),
+                    phone        = snapshot.get("phone"),
+                    description  = snapshot.get("description"),
+                    spec_groups  = spec_groups_json,
+                    image_paths  = image_paths_json,
+                    timestamp    = snapshot.get("timestamp"),
+                )
+                session.add(row)
+    return row
+
+
+async def list_saved_listings(user_id: int, offset: int = 0, limit: int = 1) -> list[SavedListing]:
+    """Return saved listings for a user, newest first, with pagination."""
+    async with get_session() as session:
+        result = await session.execute(
+            select(SavedListing)
+            .where(SavedListing.user_id == user_id)
+            .order_by(SavedListing.saved_at.desc())
+            .offset(offset)
+            .limit(limit)
+        )
+        return list(result.scalars().all())
+
+
+async def count_saved_listings(user_id: int) -> int:
+    """Return total number of saved listings for a user."""
+    async with get_session() as session:
+        result = await session.execute(
+            select(func.count()).where(SavedListing.user_id == user_id)
+        )
+        return result.scalar_one() or 0
+
+
+async def delete_saved_listing(user_id: int, saved_listing_id: int) -> bool:
+    """
+    Delete a saved listing row and its associated image files from disk.
+    Returns True if deleted, False if not found (prevents cross-user deletion).
+    """
+    async with get_session() as session:
+        async with session.begin():
+            result = await session.execute(
+                select(SavedListing).where(
+                    SavedListing.id == saved_listing_id,
+                    SavedListing.user_id == user_id,
+                ).limit(1)
+            )
+            row = result.scalar_one_or_none()
+            if not row:
+                return False
+            listing_id = row.listing_id
+            await session.delete(row)
+    await _remove_listing_images(listing_id)
+    logger.info("[DB] Deleted saved listing %d (listing %s) for user %d", saved_listing_id, listing_id, user_id)
+    return True
+
+
+async def search_saved_listings(user_id: int, query: str) -> list[SavedListing]:
+    """
+    Search saved listings by title or full_address.
+    Fetches all rows for the user and filters in Python so that str.lower()
+    (which handles Armenian case-folding correctly) is used instead of
+    SQLite's ASCII-only LOWER().
+    """
+    async with get_session() as session:
+        result = await session.execute(
+            select(SavedListing)
+            .where(SavedListing.user_id == user_id)
+            .order_by(SavedListing.saved_at.desc())
+        )
+        rows = list(result.scalars().all())
+
+    q = query.lower()
+    return [
+        r for r in rows
+        if (r.title or "") and q in r.title.lower()
+        or (r.full_address or "") and q in r.full_address.lower()
+        or (r.note or "") and q in r.note.lower()
+    ]
+
+
+async def update_saved_listing_note(user_id: int, saved_listing_id: int, note: str) -> bool:
+    """Update just the note field of a saved listing. Returns True if found."""
+    async with get_session() as session:
+        async with session.begin():
+            result = await session.execute(
+                select(SavedListing).where(
+                    SavedListing.id == saved_listing_id,
+                    SavedListing.user_id == user_id,
+                ).limit(1)
+            )
+            row = result.scalar_one_or_none()
+            if not row:
+                return False
+            row.note = note
+    logger.info("[DB] Updated note for saved listing %d", saved_listing_id)
+    return True
