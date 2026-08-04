@@ -42,6 +42,8 @@ from aiogram.types import (
     BufferedInputFile,
     FSInputFile,
     InputMediaPhoto,
+    MenuButtonWebApp,
+    WebAppInfo,
     TelegramObject,
 )
 from aiogram.exceptions import TelegramForbiddenError
@@ -60,6 +62,18 @@ logger = logging.getLogger(__name__)
 _start_time: float = time.time()
 _admin_session_alerted: bool = False   # one-shot flag: reset on successful login
 _docker_client: _docker.DockerClient | None = None
+
+_COMMANDS_HELP_TEXT: str = (
+    "📋 <b>Հրամաններ՝</b>\n"
+    "  /start — Փոխել կատեգորիան\n"
+    "  /stop — Ժամ. դադարեցնել ծանուցումները\n"
+    "  /status — Ձեր վիճակագրությունը\n"
+    "  /delete — Ջնջել հաշիվը\n"
+    "  /reset — Մաքրել պատմությունը և սկսել նոր հաշվարկից\n"
+    "  /set_url — Փոփոխել հետևվող URL-ը (առաջադեմ)\n"
+    "  /dashboard — Բացել Dashboard-ը\n"
+    "  /commands — Ցուցադրել այս հրամանները"
+)
 
 
 def _get_docker_client() -> _docker.DockerClient | None:
@@ -175,18 +189,8 @@ def _build_deal_keyboard(prop: str) -> InlineKeyboardMarkup:
 
 
 def _build_pdf_keyboard(listing_id: str) -> InlineKeyboardMarkup:
-    """Inline keyboard attached to every listing alert with PDF + Save options."""
+    """Inline keyboard attached to every listing alert with Save option."""
     return InlineKeyboardMarkup(inline_keyboard=[
-        [
-            InlineKeyboardButton(
-                text="📄 PDF (Հաճախորդ)",
-                callback_data=f"pdf_client_{listing_id}",
-            ),
-            InlineKeyboardButton(
-                text="📋 PDF (Գործակալ)",
-                callback_data=f"pdf_agent_{listing_id}",
-            ),
-        ],
         [
             InlineKeyboardButton(
                 text="💾 Պահպանել",
@@ -573,15 +577,7 @@ async def cb_select_category(callback: CallbackQuery) -> None:
         f"📋 <b>Գործարք՝</b> {deal_label}\n"
         f"🔗 <b>Հղում՝</b> <a href=\"{url}\">{url}</a>\n\n"
         "⏳ <i>Համակարգը պատրաստվում է․ կստանաք միայն <b>նոր</b> հայտարարությունները։</i>\n\n"
-        "📋 <b>Հրամաններ՝</b>\n"
-        "  /start — Փոխել կատեգորիան\n"
-        "  /stop — Ժամ. դադարեցնել ծանուցումները\n"
-        "  /status — Ձեր վիճակագրությունը\n"
-        "  /delete — Ջնջել հաշիվը\n"
-        "  /saved — Դիտել պահպանված հայտարարությունները\n"
-        "  /search — Փնտրել պահպանվածների մեջ\n"
-        "  /reset — Մաքրել պատմությունը և սկսել նոր հաշվարկից\n"
-        "  /set_url — Փոփոխել հետևվող URL-ը (առաջադեմ)"
+        f"{_COMMANDS_HELP_TEXT}"
     )
     await callback.answer()
 
@@ -793,6 +789,23 @@ async def cb_pdf_client(callback: CallbackQuery) -> None:
             document=BufferedInputFile(pdf_bytes, filename=filename),
             caption=f"📄 <b>PDF Brochure</b> — {title}\n📞 <b>Հեռախոս:</b> {phone or 'N/A'}\n<i>Հաճախորդի տարբերակ (white-label)</i>",
         )
+        # ── Persist to generated_pdfs table ──────────────────────────────────────
+        try:
+            pdf_dir = config.BASE_DIR / "generated_pdfs" / str(callback.from_user.id)
+            pdf_dir.mkdir(parents=True, exist_ok=True)
+            pdf_path = pdf_dir / f"{listing_id}_client.pdf"
+            with open(pdf_path, "wb") as _pf:
+                _pf.write(pdf_bytes)
+            await database.save_generated_pdf(
+                user_id=callback.from_user.id,
+                listing_id=listing_id,
+                version="client",
+                file_path=str(pdf_path),
+                title=title,
+                price=price,
+            )
+        except Exception as _pdf_track_err:
+            logger.warning("[PDF Track] Failed to persist PDF record: %s", _pdf_track_err)
     except Exception as exc:
         logger.error("[PDF] Client brochure error for %s: %s", listing_id, exc)
         await bot.send_message(
@@ -859,6 +872,23 @@ async def cb_pdf_agent(callback: CallbackQuery) -> None:
             document=BufferedInputFile(pdf_bytes, filename=filename),
             caption=f"📋 <b>PDF Brochure</b> — {title}\n📞 <b>Հեռախոս:</b> {phone or 'N/A'}\n<i>Գործակալի տարբերակ (մանրամասն)</i>",
         )
+        # ── Persist to generated_pdfs table ──────────────────────────────────────
+        try:
+            pdf_dir = config.BASE_DIR / "generated_pdfs" / str(callback.from_user.id)
+            pdf_dir.mkdir(parents=True, exist_ok=True)
+            pdf_path = pdf_dir / f"{listing_id}_agent.pdf"
+            with open(pdf_path, "wb") as _pf:
+                _pf.write(pdf_bytes)
+            await database.save_generated_pdf(
+                user_id=callback.from_user.id,
+                listing_id=listing_id,
+                version="agent",
+                file_path=str(pdf_path),
+                title=title,
+                price=price,
+            )
+        except Exception as _pdf_track_err:
+            logger.warning("[PDF Track] Failed to persist PDF record: %s", _pdf_track_err)
     except Exception as exc:
         logger.error("[PDF] Agent brochure error for %s: %s", listing_id, exc)
         await bot.send_message(
@@ -875,8 +905,6 @@ async def cb_pdf_agent(callback: CallbackQuery) -> None:
 # ── Saved listings / in-memory pending-note state ──────────────────────────────
 
 _pending_notes: dict[int, tuple[int, datetime]] = {}  # user_id -> (saved_listing_id, requested_at)
-_search_cache: dict[int, list] = {}  # user_id -> list[SavedListing] for /search pagination
-
 
 _NOTE_TIMEOUT_MINUTES = 5
 
@@ -911,10 +939,6 @@ async def cb_save_listing(callback: CallbackQuery) -> None:
     row = await database.save_listing(user_id, listing_id, snapshot)
 
     new_kb = InlineKeyboardMarkup(inline_keyboard=[
-        [
-            InlineKeyboardButton(text="📄 PDF (Հաճախորդ)", callback_data=f"pdf_client_{listing_id}"),
-            InlineKeyboardButton(text="📋 PDF (Գործակալ)", callback_data=f"pdf_agent_{listing_id}"),
-        ],
         [
             InlineKeyboardButton(text="✅ Պահպանված է", callback_data="noop"),
             InlineKeyboardButton(text="✏️ Նշում", callback_data=f"note_{row.id}"),
@@ -981,224 +1005,30 @@ async def cb_noop(callback: CallbackQuery) -> None:
     await callback.answer()
 
 
-# ── Saved-listing card rendering ───────────────────────────────────────────────
-
-def _parse_image_paths(listing) -> list[str]:
-    """Parse the image_paths JSON column and return paths that still exist on disk."""
-    if not listing.image_paths:
-        return []
-    try:
-        paths = json.loads(listing.image_paths)
-        return [p for p in paths if os.path.exists(p)]
-    except Exception:
-        return []
+# ── /dashboard command — Telegram Mini App ─────────────────────────────────
 
 
-def _render_saved_listing_card(
-    listing,
-    index: int,
-    total: int,
-    context: str,
-    offset: int,
-) -> tuple[str, InlineKeyboardMarkup, str | None]:
-    """Build caption, keyboard, and optional photo path for a saved listing card."""
-    parts = [f"📌 <b>{listing.title or 'N/A'}</b>"]
-    parts.append(f"🔗 https://www.list.am/item/{listing.listing_id}")
-    if listing.timestamp:
-        parts.append(f"🕐 {listing.timestamp}")
-    parts.append(f"💰 <b>Գին:</b> {listing.price or 'N/A'}")
-    if listing.full_address and listing.full_address != "N/A":
-        parts.append(f"📍 <b>Հասցե:</b> {listing.full_address}")
-    if listing.phone:
-        parts.append(f"📞 <b>Հեռ.:</b> {listing.phone}")
-    if listing.note:
-        parts.append(f"✏️ <b>Նշում:</b> {listing.note}")
-    parts.append(f"\n—— {index + 1} / {total} ——")
-    caption = "\n".join(parts)
-
-    paths = _parse_image_paths(listing)
-    photo_path = paths[0] if paths else None
-
-    kb_buttons = []
-    row_prev_next = []
-    if offset > 0:
-        row_prev_next.append(InlineKeyboardButton(text="⬅️ Նախորդ", callback_data=f"{context}_page_{offset - 1}"))
-    if offset < total - 1:
-        row_prev_next.append(InlineKeyboardButton(text="➡️ Հաջորդ", callback_data=f"{context}_page_{offset + 1}"))
-    if row_prev_next:
-        kb_buttons.append(row_prev_next)
-    kb_buttons.append([InlineKeyboardButton(text="🗑 Ջնջել", callback_data=f"del_{context}_{listing.id}_{offset}")])
-
-    return caption, InlineKeyboardMarkup(inline_keyboard=kb_buttons), photo_path
-
-
-async def _send_listing_card(chat_id: int, caption: str, kb: InlineKeyboardMarkup, photo_path: str | None):
-    """Send a listing card as a photo (if available) or as a text message."""
-    if photo_path:
-        try:
-            return await bot.send_photo(chat_id, photo=FSInputFile(photo_path), caption=caption, reply_markup=kb)
-        except Exception:
-            pass
-    return await bot.send_message(chat_id, text=caption, parse_mode="HTML", reply_markup=kb)
-
-
-async def _update_listing_message(msg, caption: str, kb: InlineKeyboardMarkup, photo_path: str | None):
-    """Edit an existing listing card message, handling both photo and text messages."""
-    if photo_path:
-        try:
-            media = InputMediaPhoto(media=FSInputFile(photo_path), caption=caption, parse_mode="HTML")
-            await msg.edit_media(media, reply_markup=kb)
-            return
-        except Exception:
-            pass
-    try:
-        await msg.edit_caption(caption=caption, reply_markup=kb)
-    except Exception:
-        await msg.edit_text(caption, parse_mode="HTML", reply_markup=kb)
-
-
-# ── /saved command ──────────────────────────────────────────────────────────────
-
-@dp.message(Command("saved"))
-async def cmd_saved(message: Message) -> None:
-    """Browse saved listings, one per page, newest first."""
+@dp.message(Command("dashboard"))
+async def cmd_dashboard(message: Message) -> None:
+    """Open the WebApp dashboard for saved listings and PDFs."""
     if not message.from_user:
         return
-    user_id = message.from_user.id
-    total = await database.count_saved_listings(user_id)
-    if total == 0:
-        await message.answer("📭 Դեռ ոչ մի պահպանված հայտարարություն չունեք:")
-        return
-    listings = await database.list_saved_listings(user_id, offset=0, limit=1)
-    caption, kb, photo_path = _render_saved_listing_card(listings[0], 0, total, "saved", 0)
-    await _send_listing_card(message.chat.id, caption, kb, photo_path)
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="Բացել Dashboard", web_app=WebAppInfo(url=config.WEBAPP_URL))]
+    ])
+    await message.answer(
+        "📂 <b>Ձեր պահպանված հայտարարությունները և PDF-երը</b>\n\n"
+        "Կարող եք դիտել, ջնջել և ստեղծել PDF բրոշյուրներ:",
+        reply_markup=kb,
+    )
 
 
-@dp.callback_query(F.data.startswith("saved_page_"))
-async def cb_saved_page(callback: CallbackQuery) -> None:
-    """Navigate pages in /saved results."""
-    offset_str = callback.data.removeprefix("saved_page_")
-    try:
-        offset = int(offset_str)
-    except ValueError:
-        await callback.answer()
-        return
-    user_id = callback.from_user.id
-    total = await database.count_saved_listings(user_id)
-    if offset < 0 or offset >= total:
-        await callback.answer("❌ Սխալ էջ", show_alert=True)
-        return
-    listings = await database.list_saved_listings(user_id, offset=offset, limit=1)
-    caption, kb, photo_path = _render_saved_listing_card(listings[0], offset, total, "saved", offset)
-    await _update_listing_message(callback.message, caption, kb, photo_path)
-    await callback.answer()
-
-
-# ── /search command ───────────────────────────────────────────────────────────────
-
-@dp.message(Command("search"))
-async def cmd_search(message: Message, command: CommandObject) -> None:
-    """Search saved listings by title or address and browse results."""
+@dp.message(Command("commands"))
+async def cmd_commands(message: Message) -> None:
+    """Show the list of available commands."""
     if not message.from_user:
         return
-    query = (command.args or "").strip()
-    if not query:
-        await message.answer(
-            "📝 <b>Օգտագործեք՝</b>\n"
-            "<code>/search &lt;բառ&gt;</code>\n\n"
-            "Օրինակ՝ <code>/search Կենտրոն</code>"
-        )
-        return
-    user_id = message.from_user.id
-    results = await database.search_saved_listings(user_id, query)
-    if not results:
-        await message.answer(f"🔍 <b>«{query}»</b> — ոչինչ չի գտնվել:")
-        return
-    _search_cache[user_id] = results
-    caption, kb, photo_path = _render_saved_listing_card(results[0], 0, len(results), "search", 0)
-    await _send_listing_card(message.chat.id, caption, kb, photo_path)
-
-
-@dp.callback_query(F.data.startswith("search_page_"))
-async def cb_search_page(callback: CallbackQuery) -> None:
-    """Navigate pages in /search results."""
-    offset_str = callback.data.removeprefix("search_page_")
-    try:
-        offset = int(offset_str)
-    except ValueError:
-        await callback.answer()
-        return
-    user_id = callback.from_user.id
-    results = _search_cache.get(user_id)
-    if not results or offset < 0 or offset >= len(results):
-        await callback.answer("❌ Արդյունքները ժամկետանց են, խնդրում ենք կրկին որոնել:", show_alert=True)
-        return
-    listing = results[offset]
-    caption, kb, photo_path = _render_saved_listing_card(listing, offset, len(results), "search", offset)
-    await _update_listing_message(callback.message, caption, kb, photo_path)
-    await callback.answer()
-
-
-# ── Delete from saved / search ─────────────────────────────────────────────────
-
-@dp.callback_query(F.data.startswith("del_saved_"))
-async def cb_del_saved(callback: CallbackQuery) -> None:
-    """Delete a listing from /saved pagination and advance to the next card."""
-    parts = callback.data.split("_")
-    if len(parts) < 4:
-        return
-    try:
-        pk_id = int(parts[2])
-        offset = int(parts[3])
-    except ValueError:
-        await callback.answer()
-        return
-    user_id = callback.from_user.id
-    ok = await database.delete_saved_listing(user_id, pk_id)
-    if not ok:
-        await callback.answer("❌ Չի գտնվել", show_alert=True)
-        return
-    total = await database.count_saved_listings(user_id)
-    if total == 0:
-        await callback.message.edit_text("🗑 Բոլոր պահպանվածները ջնջված են:")
-        await callback.answer("✅ Ջնջվեց!")
-        return
-    new_offset = min(offset, total - 1)
-    listings = await database.list_saved_listings(user_id, offset=new_offset, limit=1)
-    caption, kb, photo_path = _render_saved_listing_card(listings[0], new_offset, total, "saved", new_offset)
-    await _update_listing_message(callback.message, caption, kb, photo_path)
-    await callback.answer("✅ Ջնջվեց!")
-
-
-@dp.callback_query(F.data.startswith("del_search_"))
-async def cb_del_search(callback: CallbackQuery) -> None:
-    """Delete a listing from /search results and show the next result."""
-    parts = callback.data.split("_")
-    if len(parts) < 4:
-        return
-    try:
-        pk_id = int(parts[2])
-        offset = int(parts[3])
-    except ValueError:
-        await callback.answer()
-        return
-    user_id = callback.from_user.id
-    ok = await database.delete_saved_listing(user_id, pk_id)
-    if not ok:
-        await callback.answer("❌ Չի գտնվել", show_alert=True)
-        return
-    cached = _search_cache.get(user_id, [])
-    cached = [r for r in cached if r.id != pk_id]
-    if cached:
-        _search_cache[user_id] = cached
-        new_offset = min(offset, len(cached) - 1)
-        listing = cached[new_offset]
-        caption, kb, photo_path = _render_saved_listing_card(listing, new_offset, len(cached), "search", new_offset)
-        await _update_listing_message(callback.message, caption, kb, photo_path)
-    else:
-        _search_cache.pop(user_id, None)
-        await callback.message.edit_text("🗑 Որոնման արդյունքում այլևս ոչինչ չկա:")
-    await callback.answer("✅ Ջնջվեց!")
+    await message.answer(_COMMANDS_HELP_TEXT)
 
 
 @dp.message(Command("status"))
@@ -1451,6 +1281,7 @@ async def scrape_loop() -> None:
                         _admin_has_session = is_session_valid(_c)
                     except Exception:
                         pass
+                logger.info("[Loop] Admin session check: has_session=%s, cookies_present=%s", _admin_has_session, bool(_admin_sess))
                 if not _admin_has_session and not _admin_session_alerted:
                     _admin_session_alerted = True
                     asyncio.create_task(safe_send_message(
@@ -1553,7 +1384,12 @@ async def scrape_loop() -> None:
                                     continue
 
                                 # Fetch the exact creation/update timestamp from the detail page
+                                list_page_ts = item.timestamp
                                 item.timestamp, item.phone = await scrape_item_details_with_auth(item.listing_id, user.chat_id)
+
+                                # If detail-page timestamp fetch failed, don't treat as "old" —
+                                # fall back to the list-page timestamp we already had.
+                                effective_ts = item.timestamp if item.timestamp and item.timestamp != "N/A" else list_page_ts
 
                                 # Always mark as seen so we never re-check this listing
                                 await database.save_seen_listing(
@@ -1568,10 +1404,10 @@ async def scrape_loop() -> None:
                                 )
 
                                 # Skip alert if the listing is older than 6 minutes
-                                if not is_timestamp_recent(item.timestamp):
+                                if not is_timestamp_recent(effective_ts):
                                     logger.info(
-                                        "[Loop] Skipping old listing %s for user %d (ts=%s)",
-                                        item.listing_id, user.chat_id, item.timestamp,
+                                        "[Loop] Skipping old listing %s for user %d (ts=%s, detail_ts=%s)",
+                                        item.listing_id, user.chat_id, effective_ts, item.timestamp,
                                     )
                                     continue
 
@@ -1642,6 +1478,10 @@ _scrape_task: Optional[asyncio.Task] = None
 async def on_startup() -> None:
     global _scrape_task
     await database.init_db()
+
+    await bot.set_chat_menu_button(
+        menu_button=MenuButtonWebApp(text="Dashboard", web_app=WebAppInfo(url=config.WEBAPP_URL))
+    )
 
     _cleanup_legacy_cookie_file()
 

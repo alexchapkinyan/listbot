@@ -93,6 +93,14 @@ async def start_remote_login(
                     await on_timeout()
                 return
 
+            # ── Warm up session cookies (e.g. ulc, lang) by visiting a category page ──
+            try:
+                await page.goto("https://www.list.am/category/1386", wait_until="domcontentloaded", timeout=15000)
+                await asyncio.sleep(2.0)
+                logger.info("[RemoteLogin] Visited category page to warm up session cookies (e.g. ulc).")
+            except Exception as exc:
+                logger.warning("[RemoteLogin] Category page visit failed (non-fatal): %s", exc)
+
             # ── Wait for async cookie settling ─────────────────────────────
             logger.info("[RemoteLogin] Waiting 3s for session cookies to settle …")
             await asyncio.sleep(3.0)

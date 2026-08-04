@@ -62,6 +62,10 @@ HEADLESS: bool = os.getenv("HEADLESS", "true").lower() in ("1", "true", "yes")
 # URL to FlareSolverr service (e.g. http://flaresolverr:8191/v1)
 FLARESOLVERR_URL: str | None = os.getenv("FLARESOLVERR_URL")
 
+# ── WebApp / Telegram Mini App ───────────────────────────────────────────────
+# Public HTTPS URL where the Mini App frontend + API are reachable.
+WEBAPP_URL: str = (os.getenv("WEBAPP_URL") or "http://localhost:8000").strip()
+
 # ── Logging ───────────────────────────────────────────────────────────────────
 LOG_LEVEL: str = os.getenv("LOG_LEVEL", "INFO").upper()
 

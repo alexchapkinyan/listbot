@@ -1,4 +1,7 @@
+version: '3.8'
+
 services:
+  # 1. Քո Telegram Բոտը (bot.py)
   listbot:
     build: .
     container_name: listbot
@@ -6,7 +9,6 @@ services:
     env_file:
       - .env
     volumes:
-      # Named volume — Docker manages storage, avoids macOS Desktop permission issues
       - listbot_data:/app/data
       - /var/run/docker.sock:/var/run/docker.sock
     environment:
@@ -21,6 +23,29 @@ services:
         max-size: "10m"
         max-file: "5"
 
+  # 2. Քո Mini App Webapp-ը (api.py)
+  listbot-webapp:
+    build: .
+    container_name: listbot-webapp
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      - listbot_data:/app/data
+    environment:
+      - DATABASE_URL=sqlite+aiosqlite:////app/data/listbot.db
+      - PORT=8001
+      - PYTHONUNBUFFERED=1
+    command: uvicorn webapp.api:app --host 0.0.0.0 --port 8001
+    ports:
+      - "8001:8001"
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  # 3. FlareSolverr
   flaresolverr:
     image: ghcr.io/flaresolverr/flaresolverr:latest
     container_name: flaresolverr
@@ -32,6 +57,7 @@ services:
       - TZ=Asia/Yerevan
       - CAPTCHA_SOLVER=none
 
+  # 4. Neko
   neko:
     profiles: ["remote-login"]
     build:
@@ -42,9 +68,9 @@ services:
     cap_add:
       - SYS_ADMIN
     ports:
-      - "127.0.0.1:9223:9223"    # CDP — connect_over_cdp via socat proxy (local only)
-      - "127.0.0.1:8080:8080"    # Neko Web UI (local only)
-      - "56000-56100:56000-56100/udp"  # WebRTC media (ICE-lite → 1 port/client)
+      - "127.0.0.1:9223:9223"
+      - "127.0.0.1:8080:8080"
+      - "56000-56100:56000-56100/udp"
     environment:
       - NEKO_PASSWORD=${NEKO_PASSWORD}
       - NEKO_PASSWORD_ADMIN=${NEKO_PASSWORD_ADMIN}
@@ -58,6 +84,19 @@ services:
       options:
         max-size: "10m"
         max-file: "5"
+
+  # 5. Nginx Proxy Manager (Անվճար HTTPS-ի կառավարում)
+  nginx-proxy-manager:
+    image: 'jc21/nginx-proxy-manager:latest'
+    container_name: nginx-proxy-manager
+    restart: unless-stopped
+    ports:
+      - '80:80'
+      - '81:81'
+      - '443:443'
+    volumes:
+      - ./npm/data:/data
+      - ./npm/letsencrypt:/etc/letsencrypt
 
 volumes:
   listbot_data:

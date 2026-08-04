@@ -12,6 +12,7 @@ import asyncio
 import io
 import logging
 import os
+import random
 import re
 from pathlib import Path
 from typing import Optional
@@ -390,30 +391,37 @@ async def _scrape_listing_detail(
                         except Exception:
                             pass
 
-                    # ── Scroll to trigger lazy-loading of gallery images ──────────
-                    logger.info("[PDF-Scraper] Scrolling page to trigger lazy loading of gallery images.")
-                    await page.mouse.wheel(0, 5000)
-                    await asyncio.sleep(1.5)  # Wait for lazy loading
+                    # ── Wait for gallery data to become available (selector OR inline script) ──
+                    logger.info("[PDF-Scraper] Waiting for gallery data to become available.")
+                    for _ in range(5):
+                        await page.mouse.wheel(0, 800)
+                        await asyncio.sleep(0.6)
+
+                    try:
+                        await page.wait_for_function(
+                            """() => {
+                                if (document.querySelectorAll('div.vit div.po89 div.p img').length > 0) return true;
+                                for (const s of document.querySelectorAll('script:not([src])')) {
+                                    if (/\\/\\/(?:s|img)\\.list\\.am\\/f\\/\\d+\\/\\d+\\.(?:webp|jpg|jpeg)/.test(s.textContent)) return true;
+                                }
+                                return false;
+                            }""",
+                            timeout=12000,
+                        )
+                    except Exception:
+                        logger.warning(
+                            "[PDF-Scraper] wait_for_function timed out waiting for gallery data for %s",
+                            listing_id,
+                        )
 
                     # ── Gallery images ────────────────────────────────────────────
                     try:
-                        # Wait for the new gallery container to render
-                        try:
-                            await page.wait_for_selector(
-                                "div.vit div.po89 div.p img", timeout=10000
-                            )
-                        except Exception:
-                            logger.warning(
-                                "[PDF-Scraper] wait_for_selector timed out for %s",
-                                listing_id,
-                            )
-
-                        # Scroll thumbnails into view to trigger lazy loading
+                        # Scroll thumbnails into view (harmless if already loaded)
                         await page.evaluate("""
                             document.querySelectorAll('div.vit div.po89 div.p img')
                                 .forEach(img => img.scrollIntoView());
                         """)
-                        await asyncio.sleep(1.0)
+                        await asyncio.sleep(0.5)
 
                         # PRIMARY: new listing gallery selector
                         imgs = await page.query_selector_all("div.vit div.po89 div.p img")

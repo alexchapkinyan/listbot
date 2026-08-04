@@ -299,6 +299,7 @@ async def _scrape_flaresolverr(url: str, proxy: Optional[str], return_cookies: b
                 "path": c.get("path", "/"),
             }
             for c in fs_cookies
+            if "list.am" in c.get("domain", "")
         ]
 
     if proxy:
@@ -793,6 +794,7 @@ async def _fetch_phone_via_flaresolverr(listing_id: str) -> str:
                 "path": c.get("path", "/"),
             }
             for c in fs_cookies
+            if "list.am" in c.get("domain", "")
         ]
 
     try:
@@ -809,17 +811,20 @@ async def _fetch_phone_via_flaresolverr(listing_id: str) -> str:
                             if phone:
                                 logger.info("[FlareSolverr] Phone fetch for %s succeeded via FS", listing_id)
                                 return phone
-                            logger.debug("[FlareSolverr] Phone fetch for %s: FS returned empty/no phone", listing_id)
+                            logger.warning(
+                                "[FlareSolverr] Phone fetch for %s: FS returned empty/no phone. html_len=%d html_snippet=%s",
+                                listing_id, len(html), html[:400],
+                            )
                         else:
-                            logger.debug(
-                                "[FlareSolverr] Phone fetch for %s: FS returned status=%s html_len=%d",
-                                listing_id, status_code, len(html),
+                            logger.warning(
+                                "[FlareSolverr] Phone fetch for %s: FS returned status=%s html_len=%d html_snippet=%s",
+                                listing_id, status_code, len(html), html[:200],
                             )
                     else:
-                        logger.debug("[FlareSolverr] Phone fetch for %s: FS status not ok: %s",
+                        logger.warning("[FlareSolverr] Phone fetch for %s: FS status not ok: %s",
                                      listing_id, data.get("message"))
     except Exception as e:
-        logger.debug("[FlareSolverr] Phone fetch for %s failed: %s", listing_id, e)
+        logger.warning("[FlareSolverr] Phone fetch for %s failed: %s", listing_id, e)
     return ""
 
 

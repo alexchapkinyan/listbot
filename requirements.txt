@@ -27,3 +27,7 @@ fpdf2==2.7.9
 
 # ── Docker SDK (start/stop neko container for guided login) ──────────────────
 docker>=7.0.0
+
+# ── WebApp backend API ──────────────────────────────────────────────────────
+fastapi>=0.115.0
+uvicorn[standard]>=0.32.0

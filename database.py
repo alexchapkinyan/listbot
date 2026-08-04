@@ -161,6 +161,28 @@ class SavedListing(Base):
     )
 
 
+class GeneratedPdf(Base):
+    """
+    Tracks PDF brochures that have been generated (from alert buttons or API).
+    One row per (user_id, listing_id, version) — regenerating overwrites the
+    existing file and updates the record.
+    """
+    __tablename__ = "generated_pdfs"
+
+    id           = Column(Integer,    primary_key=True, autoincrement=True)
+    user_id      = Column(BigInteger, nullable=False, index=True)
+    listing_id   = Column(String(64), nullable=False)
+    version      = Column(String(16), nullable=False)   # "client" or "agent"
+    file_path    = Column(Text,       nullable=False)
+    title        = Column(Text,       nullable=True)
+    price        = Column(String(128),nullable=True)
+    generated_at = Column(DateTime,   default=lambda: datetime.now(timezone.utc))
+
+    __table_args__ = (
+        UniqueConstraint("user_id", "listing_id", "version", name="uq_user_listing_pdf_version"),
+    )
+
+
 # ── Engine & Session factory ──────────────────────────────────────────────────
 
 engine   = None
@@ -612,21 +634,69 @@ async def clear_seen_listings(chat_id: int) -> int:
 
 async def delete_user(chat_id: int) -> bool:
     """
-    Completely remove a user and all their data from the database.
-    Deletes their seen_listings first, then the user row itself.
+    Completely remove a user and ALL their data from the database and disk.
+    Covers: saved_listings (rows + image files), generated_pdfs (rows + PDF
+    files), seen_listings, user_listing_actions, List.am session, Playwright
+    storage state, and the user row itself.
     Returns True if the user existed and was deleted, False otherwise.
     """
+    import shutil as _shutil
+    import os as _os
+
     async with get_session() as session:
         async with session.begin():
-            # Remove all seen listings first (FK constraint)
+            # Collect listing_ids before deleting saved_listings rows
+            listing_rows = await session.execute(
+                select(SavedListing.listing_id).where(SavedListing.user_id == chat_id)
+            )
+            listing_ids = [row[0] for row in listing_rows.all()]
+
+            # saved_listings + physical images
+            await session.execute(
+                delete(SavedListing).where(SavedListing.user_id == chat_id)
+            )
+
+            # generated_pdfs rows (physical files removed below, outside txn)
+            await session.execute(
+                delete(GeneratedPdf).where(GeneratedPdf.user_id == chat_id)
+            )
+
+            # user_listing_actions
+            await session.execute(
+                delete(UserListingAction).where(UserListingAction.user_id == chat_id)
+            )
+
+            # seen_listings
             await session.execute(
                 delete(SeenListing).where(SeenListing.chat_id == chat_id)
             )
-            # Remove the user row
+
+            # List.am session
+            ls_row = await session.get(ListamSession, chat_id)
+            if ls_row:
+                await session.delete(ls_row)
+
+            # Playwright storage state
+            ss_row = await session.get(UserSessionState, chat_id)
+            if ss_row:
+                await session.delete(ss_row)
+
+            # user row
             result = await session.execute(
                 delete(User).where(User.chat_id == chat_id)
             )
-            return result.rowcount > 0
+            user_found = result.rowcount > 0
+
+    # ── Physical file cleanup (outside transaction) ──────────────────────
+    for lid in listing_ids:
+        await _remove_listing_images(lid)
+
+    pdf_dir = _os.path.join(str(config.BASE_DIR / "generated_pdfs"), str(chat_id))
+    if _os.path.isdir(pdf_dir):
+        _shutil.rmtree(pdf_dir)
+        logger.info("[DB] Removed PDF directory %s for user %d", pdf_dir, chat_id)
+
+    return user_found
 
 
 async def toggle_favorite(user_id: int, listing_id: str) -> bool:
@@ -1005,3 +1075,83 @@ async def update_saved_listing_note(user_id: int, saved_listing_id: int, note: s
             row.note = note
     logger.info("[DB] Updated note for saved listing %d", saved_listing_id)
     return True
+
+
+async def get_saved_listing_by_id(user_id: int, saved_id: int) -> SavedListing | None:
+    """Fetch a specific saved listing by its PK, scoped to user_id. Returns None if not found."""
+    async with get_session() as session:
+        result = await session.execute(
+            select(SavedListing).where(
+                SavedListing.id == saved_id,
+                SavedListing.user_id == user_id,
+            ).limit(1)
+        )
+        return result.scalar_one_or_none()
+
+
+# ── Generated PDF CRUD ──────────────────────────────────────────────────────
+
+
+async def save_generated_pdf(
+    user_id: int,
+    listing_id: str,
+    version: str,
+    file_path: str,
+    title: str,
+    price: str,
+) -> GeneratedPdf:
+    """
+    Upsert a generated-pdf record.
+    Unique on (user_id, listing_id, version) so regenerating overwrites.
+    Returns the GeneratedPdf ORM instance.
+    """
+    async with get_session() as session:
+        async with session.begin():
+            existing = await session.execute(
+                select(GeneratedPdf).where(
+                    GeneratedPdf.user_id == user_id,
+                    GeneratedPdf.listing_id == listing_id,
+                    GeneratedPdf.version == version,
+                ).limit(1)
+            )
+            row = existing.scalar_one_or_none()
+            if row:
+                row.file_path    = file_path
+                row.title        = title
+                row.price        = price
+                row.generated_at = datetime.now(timezone.utc)
+                logger.info("[DB] Updated generated PDF for user %d listing %s version %s", user_id, listing_id, version)
+            else:
+                row = GeneratedPdf(
+                    user_id    = user_id,
+                    listing_id = listing_id,
+                    version    = version,
+                    file_path  = file_path,
+                    title      = title,
+                    price      = price,
+                )
+                session.add(row)
+    return row
+
+
+async def list_generated_pdfs(user_id: int) -> list[GeneratedPdf]:
+    """Return all generated PDFs for a user, newest first."""
+    async with get_session() as session:
+        result = await session.execute(
+            select(GeneratedPdf)
+            .where(GeneratedPdf.user_id == user_id)
+            .order_by(GeneratedPdf.generated_at.desc())
+        )
+        return list(result.scalars().all())
+
+
+async def get_generated_pdf(pdf_id: int, user_id: int) -> GeneratedPdf | None:
+    """Fetch one generated PDF by PK, scoped to user_id. Returns None if not found."""
+    async with get_session() as session:
+        result = await session.execute(
+            select(GeneratedPdf).where(
+                GeneratedPdf.id == pdf_id,
+                GeneratedPdf.user_id == user_id,
+            ).limit(1)
+        )
+        return result.scalar_one_or_none()
