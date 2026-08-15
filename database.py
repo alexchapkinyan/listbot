@@ -781,7 +781,7 @@ async def save_listam_session(
     chat_id:      int,
     cookies_json: str,
     user_agent:   str,
-    ttl_hours:    int = 24,
+    ttl_hours:    int = 336,
 ) -> None:
     """
     Persist authenticated List.am session cookies for a user.

@@ -66,6 +66,15 @@ FLARESOLVERR_URL: str | None = os.getenv("FLARESOLVERR_URL")
 # Public HTTPS URL where the Mini App frontend + API are reachable.
 WEBAPP_URL: str = (os.getenv("WEBAPP_URL") or "http://localhost:8000").strip()
 
+# ── Standard User-Agent ──────────────────────────────────────────────────────
+# Used consistently across curl_cffi, Playwright, and FlareSolverr requests
+# to avoid fingerprint mismatches that trigger Cloudflare challenges.
+STANDARD_UA: str = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/125.0.0.0 Safari/537.36"
+)
+
 # ── Logging ───────────────────────────────────────────────────────────────────
 LOG_LEVEL: str = os.getenv("LOG_LEVEL", "INFO").upper()
 

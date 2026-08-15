@@ -51,7 +51,7 @@ from aiogram.dispatcher.middlewares.base import BaseMiddleware
 
 import config
 import database
-from auth import is_session_valid
+from auth import is_session_valid, analyze_session
 from scraper import scrape_listings, scrape_item_details, scrape_item_details_with_auth, is_timestamp_recent
 import scraper as _scraper_mod
 import remote_login
@@ -62,6 +62,11 @@ logger = logging.getLogger(__name__)
 _start_time: float = time.time()
 _admin_session_alerted: bool = False   # one-shot flag: reset on successful login
 _docker_client: _docker.DockerClient | None = None
+
+_SESSION_EXPIRED_ALERT_TEXT: str = (
+    "⚠️ <b>List.am սեսիան ավարտվել է կամ անվավեր է։</b>\n\n"
+    "Անհրաժեշտ է նոր մուտք գործել <b>/login_guide</b> հրամանով։"
+)
 
 _COMMANDS_HELP_TEXT: str = (
     "📋 <b>Հրամաններ՝</b>\n"
@@ -478,7 +483,7 @@ async def cb_start_guided_login(callback: CallbackQuery) -> None:
 
         cookies_json = json.dumps(cookies)
         ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
-        await database.save_listam_session(user.id, cookies_json, ua, ttl_hours=24)
+        await database.save_listam_session(user.id, cookies_json, ua, ttl_hours=336)
 
         if storage_state:
             await database.save_user_storage_state(user.id, storage_state)
@@ -1047,7 +1052,7 @@ async def cmd_status(message: Message) -> None:
         if stats.get("latest") else "Not yet"
     )
 
-    # Session status line — admin only
+    # Session status line — admin only (granular state via analyze_session)
     session_line = ""
     if message.from_user.id == config.ADMIN_CHAT_ID:
         _sess = await database.get_listam_session(message.from_user.id)
@@ -1055,8 +1060,17 @@ async def cmd_status(message: Message) -> None:
         if _sess:
             try:
                 _c = json.loads(_sess.cookies_json)
-                if is_session_valid(_c):
+                _state = analyze_session(_c)
+                if _state.is_fully_valid:
                     _status = "✅ Սեսիան ակտիվ է"
+                elif not _state.has_u:
+                    _status = "❌ Սեսիան բացակայում է"
+                elif _state.cf_expired:
+                    _status = "⚠️ CF clearance-ը հնացել է (auto-refresh կփորձի)"
+                elif not _state.has_cf_clearance:
+                    _status = "⚠️ CF clearance-ը բացակայում է"
+                else:
+                    _status = "⚠️ Սեսիայի կարգավիճակն անհայտ է"
             except Exception:
                 pass
         session_line = f"\n🔑 <b>List.am Session:</b> {_status}"
@@ -1270,26 +1284,40 @@ async def scrape_loop() -> None:
             if not users:
                 logger.info("[Loop] No active users — skipping cycle.")
             else:
-                # ── Admin session check (one-time alert per expiry) ──────────
+                # ── Admin session diagnostic (non-blocking) ─────────────────
+                # Session state is logged for observability but NEVER blocks scraping.
+                # Listings are always delivered; phone numbers may be missing if
+                # session is degraded. One-shot alert only fires for NO_SESSION.
                 global _admin_session_alerted
                 _admin_sess = await database.get_listam_session(config.ADMIN_CHAT_ID)
-                _admin_has_session = False
+                _sess_state = None
                 if _admin_sess:
                     try:
                         import json as _j
                         _c = _j.loads(_admin_sess.cookies_json)
-                        _admin_has_session = is_session_valid(_c)
+                        _sess_state = analyze_session(_c)
                     except Exception:
                         pass
-                logger.info("[Loop] Admin session check: has_session=%s, cookies_present=%s", _admin_has_session, bool(_admin_sess))
-                if not _admin_has_session and not _admin_session_alerted:
+                # Derive human-readable state string from SessionState dataclass
+                if _sess_state is None:
+                    _state_str = "NO_DB_RECORD"
+                elif not _sess_state.has_u:
+                    _state_str = "NO_SESSION"
+                elif not _sess_state.has_cf_clearance:
+                    _state_str = "MISSING_CF"
+                elif _sess_state.cf_expired:
+                    _state_str = "CF_EXPIRED"
+                else:
+                    _state_str = "FULLY_VALID"
+                logger.info(
+                    "[Loop] Admin session diagnostic: state=%s",
+                    _state_str,
+                )
+                if (_sess_state is None or not _sess_state.has_u) and not _admin_session_alerted:
                     _admin_session_alerted = True
                     asyncio.create_task(safe_send_message(
                         chat_id=config.ADMIN_CHAT_ID,
-                        text=(
-                            "⚠️ <b>List.am սեսիան ավարտվել է կամ անվավեր է։</b>\n\n"
-                            "Անհրաժեշտ է նոր մուտք գործել <b>/login_guide</b> հրամանով։"
-                        )
+                        text=_SESSION_EXPIRED_ALERT_TEXT,
                     ))
 
                 # Group users by their target URL
@@ -1403,8 +1431,10 @@ async def scrape_loop() -> None:
                                     phone=item.phone,
                                 )
 
-                                # Skip alert if the listing is older than 6 minutes
-                                if not is_timestamp_recent(effective_ts):
+                                # Skip alert ONLY if timestamp is present and confirmed old.
+                                # Empty/N/A timestamps mean we couldn't parse the time — treat
+                                # as NEW to avoid silently dropping fresh listings.
+                                if effective_ts and effective_ts != "N/A" and not is_timestamp_recent(effective_ts):
                                     logger.info(
                                         "[Loop] Skipping old listing %s for user %d (ts=%s, detail_ts=%s)",
                                         item.listing_id, user.chat_id, effective_ts, item.timestamp,
@@ -1473,10 +1503,11 @@ async def scrape_loop() -> None:
 # ── Startup / Shutdown hooks ──────────────────────────────────────────────────
 
 _scrape_task: Optional[asyncio.Task] = None
+_warmup_task: Optional[asyncio.Task] = None
 
 
 async def on_startup() -> None:
-    global _scrape_task
+    global _scrape_task, _warmup_task
     await database.init_db()
 
     await bot.set_chat_menu_button(
@@ -1500,11 +1531,16 @@ async def on_startup() -> None:
 
     _scrape_task = asyncio.create_task(scrape_loop())
 
+    import session_warmup
+    _warmup_task = asyncio.create_task(session_warmup.warmup_loop())
+
 
 async def on_shutdown() -> None:
-    global _scrape_task
+    global _scrape_task, _warmup_task
     if _scrape_task:
         _scrape_task.cancel()
+    if _warmup_task:
+        _warmup_task.cancel()
     logger.info("Bot shutting down.")
     try:
         await bot.send_message(config.ADMIN_CHAT_ID, "🛑 <b>ListBot stopped.</b>")
