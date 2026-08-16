@@ -325,7 +325,7 @@ async def _scrape_listing_detail(
                 try:
                     # ── NAVIGATION FIX: no title exception; wait for real content ──
                     try:
-                        await page.goto(page_url, wait_until="domcontentloaded", timeout=45000)
+                        await page.goto(page_url, wait_until="domcontentloaded", timeout=30000)
                     except Exception as goto_err:
                         logger.warning("[PDF-Scraper] page.goto failed or timed out: %s", goto_err)
 
@@ -393,38 +393,50 @@ async def _scrape_listing_detail(
 
                     # ── Wait for gallery data to become available (selector OR inline script) ──
                     logger.info("[PDF-Scraper] Waiting for gallery data to become available.")
-                    for _ in range(5):
+                    for _ in range(3):
                         await page.mouse.wheel(0, 800)
-                        await asyncio.sleep(0.6)
+                        await asyncio.sleep(0.4)
 
-                    try:
-                        await page.wait_for_function(
-                            """() => {
-                                if (document.querySelectorAll('div.vit div.po89 div.p img').length > 0) return true;
-                                for (const s of document.querySelectorAll('script:not([src])')) {
-                                    if (/\\/\\/(?:s|img)\\.list\\.am\\/f\\/\\d+\\/\\d+\\.(?:webp|jpg|jpeg)/.test(s.textContent)) return true;
-                                }
-                                return false;
-                            }""",
-                            timeout=12000,
-                        )
-                    except Exception:
-                        logger.warning(
-                            "[PDF-Scraper] wait_for_function timed out waiting for gallery data for %s",
-                            listing_id,
-                        )
+                    # Wait for gallery images — try multiple selectors in order
+                    _GALLERY_SELECTORS = [
+                        "div.vit div.po89 div.p img",
+                        "div#iimages .grid img",
+                        "div#iimages img",
+                        "div.vit div.p img",
+                        "div.gallery img",
+                        "img[src*='list.am/f/']",
+                    ]
+                    _chosen_selector = None
+                    for _sel in _GALLERY_SELECTORS:
+                        try:
+                            await page.wait_for_function(
+                                f"""() => {{
+                                    const imgs = document.querySelectorAll('{_sel}');
+                                    return imgs.length >= 2;
+                                }}""",
+                                timeout=6000,
+                            )
+                            _chosen_selector = _sel
+                            break
+                        except Exception:
+                            continue
+                    if _chosen_selector:
+                        logger.info("[PDF-Scraper] Selector %s found ≥2 images for %s", _chosen_selector, listing_id)
+                    else:
+                        logger.warning("[PDF-Scraper] No gallery selector matched within timeout for %s", listing_id)
+                        _chosen_selector = _GALLERY_SELECTORS[0]
 
                     # ── Gallery images ────────────────────────────────────────────
                     try:
                         # Scroll thumbnails into view (harmless if already loaded)
-                        await page.evaluate("""
-                            document.querySelectorAll('div.vit div.po89 div.p img')
+                        await page.evaluate(f"""
+                            document.querySelectorAll('{_chosen_selector}')
                                 .forEach(img => img.scrollIntoView());
                         """)
                         await asyncio.sleep(0.5)
 
-                        # PRIMARY: new listing gallery selector
-                        imgs = await page.query_selector_all("div.vit div.po89 div.p img")
+                        # PRIMARY: use the chosen gallery selector
+                        imgs = await page.query_selector_all(_chosen_selector)
                         for img in imgs:
                             src = (
                                 await img.get_attribute("data-original")
@@ -466,10 +478,12 @@ async def _scrape_listing_detail(
                                     const seen = new Set();
                                     for (const s of document.querySelectorAll('script:not([src])')) {
                                         const matches = s.textContent.matchAll(
-                                            /\/\/(?:s|img)\.list\.am\/f\/(\d+)\/(\d+)\.(?:webp|jpg|jpeg)/g
+                                            /(?:https?:)?\/\/(?:s|img)\.list\.am\/f\/(\d+)\/(\d+)\.(?:webp|jpg|jpeg)/g
                                         );
                                         for (const m of matches) {
-                                            const url = 'https:' + m[0];
+                                            let url = m[0];
+                                            if (url.startsWith('//')) url = 'https:' + url;
+                                            else if (url.startsWith('http://')) url = url.replace('http://', 'https://');
                                             if (!seen.has(url)) { seen.add(url); urls.push(url); }
                                         }
                                     }
@@ -716,8 +730,31 @@ async def _scrape_listing_detail(
                                     break
 
                     # 6. Parse Gallery Images
-                    # PRIMARY: new listing gallery selector (empty src entries are skipped)
-                    imgs = soup.select('div.vit div.po89 div.p img')
+                    # PRIMARY: try multiple selectors in order until one yields ≥ 2 images
+                    _STATIC_GALLERY_SELECTORS = [
+                        "div.vit div.po89 div.p img",
+                        "div#iimages .grid img",
+                        "div#iimages img",
+                        "div.vit div.p img",
+                        "div.gallery img",
+                        "img[src*='list.am/f/']",
+                    ]
+                    _static_chosen = None
+                    for _sel in _STATIC_GALLERY_SELECTORS:
+                        imgs = soup.select(_sel)
+                        if len(imgs) >= 2:
+                            _static_chosen = _sel
+                            break
+                    if _static_chosen is None:
+                        # Fall back to first selector even if < 2 images
+                        _static_chosen = _STATIC_GALLERY_SELECTORS[0]
+                        imgs = soup.select(_static_chosen)
+
+                    logger.info(
+                        "[PDF-Scraper] Static selector %s found %d images for %s",
+                        _static_chosen, len(imgs), listing_id,
+                    )
+
                     for img in imgs:
                         src = (
                             img.get("data-original")
@@ -743,6 +780,8 @@ async def _scrape_listing_detail(
                         )
                         if src.startswith("//"):
                             src = "https:" + src
+                        elif src.startswith("http://"):
+                            src = src.replace("http://", "https://", 1)
                         if (src.startswith("http") or src.startswith("https")) and src not in result["gallery_urls"]:
                             if not any(icon in src.lower() for icon in ["heart", "star", "breadcrumb", "avatar", "medal", "logo"]):
                                 result["gallery_urls"].append(src)
@@ -756,9 +795,13 @@ async def _scrape_listing_detail(
                         for script in soup.find_all("script", src=False):
                             text = script.string or ""
                             for m in re.finditer(
-                                r'//(?:s|img)\.list\.am/f/\d+/\d+\.(?:webp|jpg|jpeg)', text
+                                r'(?:https?:)?//(?:s|img)\.list\.am/f/\d+/\d+\.(?:webp|jpg|jpeg)', text
                             ):
-                                url = "https:" + m.group(0)
+                                url = m.group(0)
+                                if url.startswith("//"):
+                                    url = "https:" + url
+                                elif url.startswith("http://"):
+                                    url = url.replace("http://", "https://", 1)
                                 if url not in result["gallery_urls"]:
                                     if not any(icon in url.lower() for icon in ["heart", "star", "breadcrumb", "avatar", "medal", "logo"]):
                                         result["gallery_urls"].append(url)
@@ -871,9 +914,16 @@ async def _scrape_listing_detail(
 
 async def _download_image(url: str, session: AsyncSession) -> Optional[bytes]:
     try:
-        r = await asyncio.wait_for(session.get(url, timeout=10), timeout=12)
+        r = await asyncio.wait_for(session.get(url, timeout=7), timeout=9)
         if r.status_code == 200 and r.content:
             return bytes(r.content)
+        # Retry ONCE with a fresh session (no cookies/proxy) on non-200
+        if r.status_code != 200:
+            logger.debug("[Brochure] Status %d for %s; retrying with fresh session.", r.status_code, url)
+            async with AsyncSession() as fresh:
+                r2 = await asyncio.wait_for(fresh.get(url, timeout=7), timeout=9)
+                if r2.status_code == 200 and r2.content:
+                    return bytes(r2.content)
     except Exception as e:
         logger.debug("[Brochure] Download failed (%s): %s", url, e)
     return None

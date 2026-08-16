@@ -64,7 +64,7 @@
       try {
         const body = await res.json();
         detail = body.detail || detail;
-      } catch (_) {}
+      } catch (_) { }
       throw new Error(detail);
     }
     return res.json();
@@ -226,19 +226,20 @@
             ? `<div class="card-address">${escapeHtml(item.full_address)}</div>`
             : ""}
           ${item.note ? `<div class="card-note">${escapeHtml(item.note)}</div>` : ""}
+          <div style="margin:4px 0;"><a href="https://www.list.am/item/${item.listing_id}" target="_blank" style="color:var(--tg-link-color);font-size:12px;text-decoration:none;">Դիտել List.am-ում ↗</a></div>
           <div class="card-date">${escapeHtml(item.timestamp || "")} · ${formatDate(item.saved_at)}</div>
           <div class="card-actions">
             <button class="btn-pdf" onclick="app.generatePdf(${item.id},'client')"
               ${pdfGenerating[item.id + "_client"] ? "disabled" : ""}>
               ${pdfGenerating[item.id + "_client"]
-                ? iconSvg("spinner") + ' <span>Ստեղծվում է…</span>'
-                : iconSvg("plus") + " Հաճախորդ"}
+            ? iconSvg("spinner") + ' <span>Ստեղծվում է…</span>'
+            : iconSvg("plus") + " Հաճախորդ"}
             </button>
             <button class="btn-pdf btn-agent" onclick="app.generatePdf(${item.id},'agent')"
               ${pdfGenerating[item.id + "_agent"] ? "disabled" : ""}>
               ${pdfGenerating[item.id + "_agent"]
-                ? iconSvg("spinner") + ' <span>Ստեղծվում է…</span>'
-                : iconSvg("plus") + " Գործակալ"}
+            ? iconSvg("spinner") + ' <span>Ստեղծվում է…</span>'
+            : iconSvg("plus") + " Գործակալ"}
             </button>
             <button class="btn-delete" onclick="app.confirmDelete(${item.id})">
               ${iconSvg("trash")}
