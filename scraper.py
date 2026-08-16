@@ -1274,6 +1274,33 @@ async def scrape_item_details_with_auth(listing_id: str, user_id: int) -> tuple[
     except Exception as e:
         logger.debug("[Scraper] Auth timestamp fetch failed for %s: %s", listing_id, e)
 
+    # ── Step 1b: Fallback timestamp via FlareSolverr / Playwright ────────────
+    # curl_cffi often gets 403 from Cloudflare; use a browser-based solver to
+    # fetch the same detail page and extract the timestamp.
+    if timestamp == "N/A":
+        logger.debug("[Scraper] curl_cffi returned no timestamp for %s, trying FlareSolverr/Playwright fallback", listing_id)
+        try:
+            proxy = proxy_cycler.current()
+            if config.FLARESOLVERR_URL:
+                status, html = await _scrape_flaresolverr(url, proxy, user_id=user_id)
+            else:
+                status, html = await _scrape_playwright(url, proxy, user_id=user_id)
+
+            if status in (200, 201) and html and len(html) > 500:
+                timestamp = _extract_timestamp_from_html(html)
+                logger.debug(
+                    "[Scraper] Fallback timestamp for %s: %s (via %s)",
+                    listing_id, timestamp,
+                    "FlareSolverr" if config.FLARESOLVERR_URL else "Playwright",
+                )
+            else:
+                logger.debug(
+                    "[Scraper] Fallback page fetch returned status=%s len=%s for %s",
+                    status, len(html or ""), listing_id,
+                )
+        except Exception as fb_exc:
+            logger.debug("[Scraper] Fallback timestamp fetch failed for %s: %s", listing_id, fb_exc)
+
     # ── Step 2: Load and analyze stored session for this user ─────────────────
     stored_cookies: list = []
     stored_ua: str = config.STANDARD_UA

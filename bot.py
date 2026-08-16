@@ -1086,6 +1086,61 @@ async def cmd_status(message: Message) -> None:
     )
 
 
+@dp.message(Command("session_status"))
+async def cmd_session_status(message: Message) -> None:
+    """Show granular List.am session state (admin only)."""
+    if not message.from_user or message.from_user.id != config.ADMIN_CHAT_ID:
+        return  # silently ignore non-admins
+
+    sess = await database.get_listam_session(message.from_user.id)
+    if not sess:
+        await message.answer(
+            "🔑 <b>List.am Session Status</b>\n\n"
+            "❌ No stored session found.\n"
+            "Use /login_guide to authenticate."
+        )
+        return
+
+    try:
+        cookies = json.loads(sess.cookies_json)
+    except Exception:
+        await message.answer(
+            "🔑 <b>List.am Session Status</b>\n\n"
+            "⚠️ Stored cookies are corrupted.\n"
+            "Use /login_guide to re-authenticate."
+        )
+        return
+
+    state = analyze_session(cookies)
+    ua = sess.user_agent or "(not set)"
+    updated = sess.updated_at.strftime("%Y-%m-%d %H:%M UTC") if sess.updated_at else "N/A"
+
+    # Build status lines
+    valid_icon = "✅" if state.is_fully_valid else "⚠️" if state.has_u else "❌"
+    u_icon = "✅" if state.has_u else "❌"
+    cf_icon = "✅" if state.has_cf_clearance and not state.cf_expired else (
+        "⚠️ Expired" if state.cf_expired else "❌ Missing"
+    )
+
+    status_text = (
+        f"🔑 <b>List.am Session Status</b>\n\n"
+        f"{valid_icon} <b>Valid:</b> {'Yes' if state.is_fully_valid else 'No'}\n"
+        f"{u_icon} <b>'u' cookie:</b> {'Present' if state.has_u else 'Missing'}\n"
+        f"{'✅' if state.has_cf_clearance else '❌'} <b>CF Clearance:</b> {cf_icon}\n"
+        f"🕐 <b>Last updated:</b> {updated}\n"
+        f"🌐 <b>User-Agent:</b> <code>{ua[:60]}{'…' if len(ua) > 60 else ''}</code>"
+    )
+
+    if not state.has_u:
+        status_text += "\n\n⚠️ Session fully expired. Use /login_guide to re-authenticate."
+    elif state.cf_expired or not state.has_cf_clearance:
+        status_text += "\n\n⚠️ CF clearance needs refresh. Auto-refresh will attempt on next scrape/warmup."
+    else:
+        status_text += "\n\n✅ Session is healthy."
+
+    await message.answer(status_text)
+
+
 @dp.message(Command("set_url"))
 async def cmd_set_url(message: Message) -> None:
     if not message.from_user:
