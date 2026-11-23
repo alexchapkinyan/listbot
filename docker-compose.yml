@@ -1,103 +1,25 @@
 version: '3.8'
 
 services:
-  # 1. Քո Telegram Բոտը (bot.py)
   listbot:
     build: .
     container_name: listbot
-    restart: unless-stopped
+    restart: always
     env_file:
       - .env
+    ports:
+      - "3000:3000"
     volumes:
-      - listbot_data:/app/data
-      - /var/run/docker.sock:/var/run/docker.sock
-    environment:
-      - DATABASE_URL=sqlite+aiosqlite:////app/data/listbot.db
-      - FLARESOLVERR_URL=http://flaresolverr:8191/v1
-      - PYTHONUNBUFFERED=1
+      - .:/app
     depends_on:
       - flaresolverr
-    logging:
-      driver: "json-file"
-      options:
-        max-size: "10m"
-        max-file: "5"
 
-  # 2. Քո Mini App Webapp-ը (api.py)
-  listbot-webapp:
-    build: .
-    container_name: listbot-webapp
-    restart: unless-stopped
-    env_file:
-      - .env
-    volumes:
-      - listbot_data:/app/data
-    environment:
-      - DATABASE_URL=sqlite+aiosqlite:////app/data/listbot.db
-      - PORT=8001
-      - PYTHONUNBUFFERED=1
-    command: uvicorn webapp.api:app --host 0.0.0.0 --port 8001
-    ports:
-      - "8001:8001"
-    logging:
-      driver: "json-file"
-      options:
-        max-size: "10m"
-        max-file: "5"
-
-  # 3. FlareSolverr
   flaresolverr:
     image: ghcr.io/flaresolverr/flaresolverr:latest
     container_name: flaresolverr
-    restart: unless-stopped
-    ports:
-      - "8191:8191"
     environment:
       - LOG_LEVEL=info
-      - TZ=Asia/Yerevan
-      - CAPTCHA_SOLVER=none
-
-  # 4. Neko
-  neko:
-    profiles: ["remote-login"]
-    build:
-      context: ./docker/neko
-    container_name: neko
-    restart: unless-stopped
-    shm_size: 2gb
-    cap_add:
-      - SYS_ADMIN
+      - PORT=8191
     ports:
-      - "127.0.0.1:9223:9223"
-      - "127.0.0.1:8080:8080"
-      - "56000-56100:56000-56100/udp"
-    environment:
-      - NEKO_PASSWORD=${NEKO_PASSWORD}
-      - NEKO_PASSWORD_ADMIN=${NEKO_PASSWORD_ADMIN}
-      - NEKO_SCREEN=1280x720@30
-      - NEKO_CHROME_FLAGS=--no-sandbox --disable-gpu --window-size=1280,720
-      - NEKO_WEBRTC_EPR=56000-56100
-      - NEKO_WEBRTC_ICELITE=1
-      - TZ=Asia/Yerevan
-    logging:
-      driver: "json-file"
-      options:
-        max-size: "10m"
-        max-file: "5"
-
-  # 5. Nginx Proxy Manager (Անվճար HTTPS-ի կառավարում)
-  nginx-proxy-manager:
-    image: 'jc21/nginx-proxy-manager:latest'
-    container_name: nginx-proxy-manager
-    restart: unless-stopped
-    ports:
-      - '80:80'
-      - '81:81'
-      - '443:443'
-    volumes:
-      - ./npm/data:/data
-      - ./npm/letsencrypt:/etc/letsencrypt
-
-volumes:
-  listbot_data:
-    driver: local
+      - "8191:8191"
+    restart: always

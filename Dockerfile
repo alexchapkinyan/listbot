@@ -1,27 +1,24 @@
-# ── Use Bookworm (Debian 12) — stable and fully compatible with Playwright ───
-FROM python:3.12-slim-bookworm
+FROM python:3.10-slim
 
-# Install base dependencies
-RUN apt-get update && apt-get install -y --no-install-recommends \
-        ca-certificates \
-        curl \
-        wget \
-        gnupg \
-        fonts-dejavu-core \
+# Տեղադրում ենք Node.js և npm, քանի որ app.js ունես
+RUN apt-get update && apt-get install -y \
+    curl \
+    && curl -sL https://deb.nodesource.com/setup_18.x | bash - \
+    && apt-get install -y nodejs \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
-# Pre-download DejaVuSans.ttf locally to prevent runtime downloads & subsetting delays
-RUN cp /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf /app/DejaVuSans.ttf
-
+# Նախ տեղադրում ենք Python կախվածությունները
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt setuptools
+RUN pip install --no-cache-dir -r requirements.txt
 
-# Install Playwright Chromium and its system dependencies
-# (We install system deps so local Playwright engine works in Docker without GUI errors)
-RUN playwright install chromium && playwright install-deps chromium
+# Եթե ունես package.json Node-ի համար
+COPY package*.json ./
+RUN if [ -f package.json ]; then npm install; fi
 
+# Քաշում ենք մնացած բոլոր ֆայլերը
 COPY . .
 
+# Որպեսզի աշխատի կոնտեյները (կարող ես փոխել՝ կախված նրանից ինչն է գլխավորը՝ app.js թե bot.py)
 CMD ["python", "bot.py"]

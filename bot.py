@@ -6,10 +6,11 @@ Each user independently:
   /stop          — pause their monitoring
   /delete        — permanently remove all personal data from the bot
   /status        — view their personal stats
+  /reset         — clear history and restart deduplication
   /set_url [URL] — manually change the list.am URL (advanced)
+  /commands      — show available commands
 
 Admin only (ADMIN_CHAT_ID):
-  /login_guide   — start secure guided login for List.am
   /admin_stats   — global stats: total users, total listings delivered
 
 Category URL map (www.list.am/category/<code>):
@@ -27,8 +28,6 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
-import docker as _docker
-
 from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
@@ -39,11 +38,6 @@ from aiogram.types import (
     CallbackQuery,
     InlineKeyboardMarkup,
     InlineKeyboardButton,
-    BufferedInputFile,
-    FSInputFile,
-    InputMediaPhoto,
-    MenuButtonWebApp,
-    WebAppInfo,
     TelegramObject,
 )
 from aiogram.exceptions import TelegramForbiddenError
@@ -51,22 +45,12 @@ from aiogram.dispatcher.middlewares.base import BaseMiddleware
 
 import config
 import database
-from auth import is_session_valid, analyze_session
-from scraper import scrape_listings, scrape_item_details, scrape_item_details_with_auth, is_timestamp_recent
+from scraper import scrape_listings, is_timestamp_recent, get_posted_timestamp
 import scraper as _scraper_mod
-import remote_login
-from pdf_brochure import generate_brochure_pdf
 
 logger = logging.getLogger(__name__)
 
 _start_time: float = time.time()
-_admin_session_alerted: bool = False   # one-shot flag: reset on successful login
-_docker_client: _docker.DockerClient | None = None
-
-_SESSION_EXPIRED_ALERT_TEXT: str = (
-    "⚠️ <b>List.am սեսիան ավարտվել է կամ անվավեր է։</b>\n\n"
-    "Անհրաժեշտ է նոր մուտք գործել <b>/login_guide</b> հրամանով։"
-)
 
 _COMMANDS_HELP_TEXT: str = (
     "📋 <b>Հրամաններ՝</b>\n"
@@ -76,21 +60,10 @@ _COMMANDS_HELP_TEXT: str = (
     "  /delete — Ջնջել հաշիվը\n"
     "  /reset — Մաքրել պատմությունը և սկսել նոր հաշվարկից\n"
     "  /set_url — Փոփոխել հետևվող URL-ը (առաջադեմ)\n"
-    "  /dashboard — Բացել Dashboard-ը\n"
     "  /commands — Ցուցադրել այս հրամանները"
 )
 
 
-def _get_docker_client() -> _docker.DockerClient | None:
-    """Lazily connect to the Docker daemon; return None on failure."""
-    global _docker_client
-    if _docker_client is None:
-        try:
-            _docker_client = _docker.from_env()
-        except Exception as e:
-            logger.error("[Docker] Failed to connect to Docker daemon: %s", e)
-            return None
-    return _docker_client
 
 bot = Bot(
     token=config.TELEGRAM_BOT_TOKEN,
@@ -193,13 +166,19 @@ def _build_deal_keyboard(prop: str) -> InlineKeyboardMarkup:
     ])
 
 
-def _build_pdf_keyboard(listing_id: str) -> InlineKeyboardMarkup:
-    """Inline keyboard attached to every listing alert with Save option."""
+def _build_filter_keyboard(prop: str, deal: str) -> InlineKeyboardMarkup:
+    """Step 3 — choose filter mode for the selected category."""
     return InlineKeyboardMarkup(inline_keyboard=[
         [
             InlineKeyboardButton(
-                text="💾 Պահպանել",
-                callback_data=f"save_{listing_id}",
+                text="🆕 Միայն նոր տեղադրվածները",
+                callback_data=f"filt_new_{prop}_{deal}",
+            ),
+        ],
+        [
+            InlineKeyboardButton(
+                text="📋 Բոլոր հայտարարությունները",
+                callback_data=f"filt_all_{prop}_{deal}",
             ),
         ],
     ])
@@ -288,13 +267,11 @@ async def send_listing_alert(chat_id: int, item) -> bool:
     """Send a formatted listing alert to a specific user's chat."""
     # Zero-width space inside link creates a hidden image preview in Telegram
     image_prefix = f'<a href="{item.image_url}">&#8203;</a>' if item.image_url else ""
-    phone_line   = f"📞 <b>Հեռ.:</b> {item.phone}\n" if getattr(item, 'phone', '') else ""
     caption = (
         f"{image_prefix}🏠 <b>Նոր հայտարարություն!</b>\n\n"
         f"📌 <b>Վերնագիր:</b> {item.title}\n"
         f"💰 <b>Գին:</b> {item.price}\n"
         f"🕐 <b>Տեղադրված:</b> {item.timestamp or 'N/A'}\n"
-        f"{phone_line}"
         f"🔗 <a href=\"{item.link}\">{item.link}</a>"
     )
     try:
@@ -302,7 +279,6 @@ async def send_listing_alert(chat_id: int, item) -> bool:
             chat_id=chat_id,
             text=caption,
             disable_web_page_preview=False,
-            reply_markup=_build_pdf_keyboard(item.listing_id),
         )
         await asyncio.sleep(random.uniform(1.2, 3.0))
         return True
@@ -392,138 +368,6 @@ async def cmd_start(message: Message, command: CommandObject) -> None:
     logger.info("User %d (%s) started the bot (token=%r).", user.id, user.username, token_arg or None)
 
 
-# ── Guided Login Flow ─────────────────────────────────────────────────────────
-
-@dp.message(Command("login_guide"))
-async def cmd_login_guide(message: Message) -> None:
-    """Prompt user to start a secure guided login session (Admin only)."""
-    if not message.from_user or message.from_user.id != config.ADMIN_CHAT_ID:
-        return
-
-    keyboard = InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(
-                    text="🔑 Բացել մուտքի պատուհանը (Open Login Window)",
-                    callback_data="start_guided_login"
-                )
-            ]
-        ]
-    )
-    await message.answer(
-        "🔐 <b>Անվտանգ մուտք List.am (Guided Login)</b>\n\n"
-        "Սեղմեք ստորև նշված կոճակը՝ անվտանգ մուտքի պատուհան բացելու համար։\n\n"
-        "Մուտք գործելուց հետո համակարգը ավտոմատ կերպով կպահպանի Ձեր սեսիան և կսկսի աշխատել։\n"
-        "<b>Դուք կարիք չունեք Ձեր գաղտնաբառը կիսելու բոտի հետ։</b>",
-        reply_markup=keyboard
-    )
-
-
-@dp.callback_query(F.data == "start_guided_login")
-async def cb_start_guided_login(callback: CallbackQuery) -> None:
-    user = callback.from_user
-    if not user or user.id != config.ADMIN_CHAT_ID:
-        return
-
-    await callback.message.edit_text(
-        "⏳ <b>Մուտքի պատուհանը բացվում է...</b>\n\n"
-        "Խնդրում ենք կատարել մուտքը բացված բրաուզերի պատուհանում։"
-    )
-    await callback.answer()
-
-    # ── Start neko container (idempotent) ────────────────────────────
-    _dc = _get_docker_client()
-    if _dc is not None:
-        try:
-            neko_ctn = await asyncio.to_thread(_dc.containers.get, "neko")
-            if neko_ctn.status != "running":
-                logger.info("[Login] Starting neko container (status=%s)...", neko_ctn.status)
-                await asyncio.to_thread(neko_ctn.start)
-        except _docker.errors.NotFound:
-            logger.info("[Login] neko container not found — creating via compose...")
-            proc = await asyncio.create_subprocess_exec(
-                "docker", "compose", "--profile", "remote-login", "up", "-d", "neko",
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-            )
-            await proc.communicate()
-    else:
-        logger.warning("[Login] Docker unavailable — skipping neko start, relying on CDP timeout fallback.")
-
-    # ── Wait for CDP port to become reachable (up to ~16s) ───────────
-    for _ in range(8):
-        try:
-            _, writer = await asyncio.wait_for(
-                asyncio.open_connection("neko", 9223), timeout=2
-            )
-            writer.close()
-            break
-        except (OSError, asyncio.TimeoutError):
-            await asyncio.sleep(2)
-    else:
-        logger.warning("[Login] neko CDP port 9223 not reachable after 16s — proceeding anyway")
-
-    async def _stop_neko():
-        """Stop the neko container; log but don't crash on failure."""
-        _dc = _get_docker_client()
-        if _dc is None:
-            logger.warning("[Login] Docker unavailable — cannot stop neko.")
-            return
-        try:
-            ctn = await asyncio.to_thread(_dc.containers.get, "neko")
-            if ctn.status == "running":
-                await asyncio.to_thread(ctn.stop, timeout=10)
-                logger.info("[Login] neko container stopped.")
-        except Exception as _stop_err:
-            logger.critical("[Login] Failed to stop neko container: %s", _stop_err)
-
-    # Callback when login is successful (redirect to /my detected)
-    async def on_success(cookies: list, storage_state: dict | None = None):
-        global _admin_session_alerted
-        _admin_session_alerted = False  # re-arm admin alert for next expiry
-
-        cookies_json = json.dumps(cookies)
-        ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
-        await database.save_listam_session(user.id, cookies_json, ua, ttl_hours=336)
-
-        if storage_state:
-            await database.save_user_storage_state(user.id, storage_state)
-
-        from scraper import get_account_info
-        account_name = await get_account_info(cookies) or "List.am Օգտատեր"
-
-        await safe_send_message(
-            chat_id=user.id,
-            text=(
-                f"✅ <b>List.am-ի մուտքը հաջողվեց!</b>\n"
-                f"Մուտք եք գործել որպես: <b>{account_name}</b>"
-            )
-        )
-        logger.info("[PW-Guide] User %d completed guided login successfully as %s.", user.id, account_name)
-
-        await _stop_neko()
-
-    async def on_timeout():
-        await safe_send_message(
-            chat_id=user.id,
-            text=(
-                "❌ <b>Մուտքի ժամանակը լրացավ կամ ձախողվեց։</b>\n\n"
-                "Խնդրում ենք փորձել կրկին /login_guide հրամանով:"
-            )
-        )
-        logger.warning("[PW-Guide] Guided login failed or timed out for user %d.", user.id)
-
-        await _stop_neko()
-
-    asyncio.create_task(
-        remote_login.start_remote_login(
-            on_success=on_success,
-            on_timeout=on_timeout,
-            timeout_seconds=300
-        )
-    )
-
-
-
 # ── Category selection — Step 1: property type ────────────────────────────────
 
 @dp.callback_query(F.data.startswith("prop_"))
@@ -556,39 +400,60 @@ async def cb_select_category(callback: CallbackQuery) -> None:
     prop_label = _PROPERTY_LABELS.get(prop, prop)
     deal_label = _DEAL_LABELS.get(deal, deal)
 
-    # Save URL, then activate monitoring (user was inactive until now)
+    # Save URL but do NOT activate yet — wait for Step 3 (filter mode)
     await database.set_user_url(chat_id, url)
-    await database.activate_user(chat_id)
 
-    # ── Admin-session guard ───────────────────────────────────────────────
-    admin_sess = await database.get_listam_session(config.ADMIN_CHAT_ID)
-    if not admin_sess:
-        if callback.from_user.id == config.ADMIN_CHAT_ID:
-            msg = (
-                "⚠️ <b>Ձեր List.am սեսիան ավարտվել է կամ բացակայում է։</b>\n\n"
-                "Խնդրում ենք մուտք գործել <b>/login_guide</b> հրամանով։"
-            )
-        else:
-            msg = (
-                "⏳ <b>Ժամանակավոր անհասանելի է</b>\n\n"
-                "Հեռախոսահամարների ցուցադրումը PDF-ներում այս պահին հասանելի չէ։\n"
-                "Խնդրում ենք փորձել մի փոքր ուշ։"
-            )
-        await safe_send_message(chat_id=chat_id, text=msg)
+    await callback.message.edit_text(
+        f"🏷 <b>Տեսակ՝</b> {prop_label}\n"
+        f"📋 <b>Գործարք՝</b> {deal_label}\n\n"
+        "🔽 <b>Ընտրեք զտիչի ռեժիմը՝</b>",
+        reply_markup=_build_filter_keyboard(prop, deal),
+    )
+    await callback.answer()
+
+    logger.info("User %d selected category %s (prop=%s, deal=%s); awaiting filter choice.", chat_id, code, prop, deal)
+
+
+@dp.callback_query(F.data.startswith("filt_"))
+async def cb_select_filter(callback: CallbackQuery) -> None:
+    """Step 3 — user chose a filter mode; save preference and activate monitoring."""
+    parts = callback.data.split("_", 3)  # e.g. "filt", "new", "house", "sale"
+    if len(parts) != 4:
+        await callback.answer("⚠️ Անհայտ զտիչ", show_alert=True)
+        return
+
+    _, mode_key, prop, deal = parts
+    filter_mode = "new_only" if mode_key == "new" else "all"
+    chat_id = callback.from_user.id
+
+    code = _CATEGORY_CODES.get((prop, deal))
+    if not code:
+        await callback.answer("⚠️ Անհայտ կատեգորիա", show_alert=True)
+        return
+
+    url = f"https://www.list.am/category/{code}"
+    prop_label = _PROPERTY_LABELS.get(prop, prop)
+    deal_label = _DEAL_LABELS.get(deal, deal)
+    filter_label = "🆕 Միայն նոր տեղադրվածները" if filter_mode == "new_only" else "📋 Բոլոր հայտարարությունները"
+
+    # Save filter preference and activate monitoring
+    await database.set_user_filter_mode(chat_id, filter_mode)
+    await database.activate_user(chat_id)
 
     await callback.message.edit_text(
         f"✅ <b>Կատեգորիան ընտրված է։</b>\n\n"
         f"🏷 <b>Տեսակ՝</b> {prop_label}\n"
         f"📋 <b>Գործարք՝</b> {deal_label}\n"
+        f"🔍 <b>Զտիչ՝</b> {filter_label}\n"
         f"🔗 <b>Հղում՝</b> <a href=\"{url}\">{url}</a>\n\n"
-        "⏳ <i>Համակարգը պատրաստվում է․ կստանաք միայն <b>նոր</b> հայտարարությունները։</i>\n\n"
+        "⏳ <i>Համակարգը պատրաստվում է․ կստանաք ծանուցումներ ըստ ձեր ընտրության։</i>\n\n"
         f"{_COMMANDS_HELP_TEXT}"
     )
     await callback.answer()
 
     # Silent seed so first cycle doesn't flood
     asyncio.create_task(seed_initial_listings(chat_id, url))
-    logger.info("User %d selected category %s (prop=%s, deal=%s, url=%s).", chat_id, code, prop, deal, url)
+    logger.info("User %d set filter_mode=%s for category %s (prop=%s, deal=%s).", chat_id, filter_mode, code, prop, deal)
 
 
 @dp.message(Command("stop"))
@@ -656,8 +521,6 @@ async def cb_confirm_delete(callback: CallbackQuery) -> None:
     """Permanently delete the user's account and all their data."""
     chat_id = callback.from_user.id
     deleted = await database.delete_user(chat_id)
-    await database.delete_listam_session(chat_id)
-    await database.delete_user_storage_state(chat_id)
     await callback.message.edit_reply_markup(reply_markup=None)  # Remove buttons
     if deleted:
         await callback.message.answer(
@@ -676,356 +539,6 @@ async def cb_cancel_delete(callback: CallbackQuery) -> None:
     await callback.message.edit_reply_markup(reply_markup=None)  # Remove buttons
     await callback.message.answer("✅ <b>Ջնջումը չեղարկվեց։</b> Ձեր հաշիվը մնում է ակտիվ։")
     await callback.answer()
-
-
-# ── PDF brochure callbacks ────────────────────────────────────────────────────
-
-def _generate_pdf_filename(full_address: str, area_sqm: str, title: str, version_suffix: str) -> str:
-    """Generate a sanitized, descriptive filename containing district/region and sqm."""
-    region = ""
-    if full_address:
-        parts = [p.strip() for p in full_address.split(",") if p.strip()]
-        if len(parts) >= 2:
-            region = parts[1]
-        elif len(parts) == 1:
-            region = parts[0]
-            
-    if not region and title and " — " in title:
-        region = title.split(" — ")[-1].strip()
-
-    if not region:
-        region = "Գույք"
-        
-    area = area_sqm.strip() if area_sqm else ""
-    if area:
-        # Remove anything in parentheses (e.g. "(ընդհանուր)", "(կառուցապատված)")
-        import re
-        area = re.sub(r'\(.*?\)', '', area).strip()
-        if "ք.մ." not in area and "քմ" not in area and "sq" not in area.lower():
-            area = f"{area} ք.մ."
-            
-    if area:
-        base_name = f"{region}, {area} ({version_suffix})"
-    else:
-        base_name = f"{region} ({version_suffix})"
-        
-    import re
-    sanitized = re.sub(r'[\\/*?:"<>|]', "", base_name)
-    sanitized = re.sub(r'\s+', " ", sanitized).strip()
-    return f"{sanitized}.pdf"
-
-
-async def _parse_listing_from_message(msg, user_id: int, listing_id: str) -> dict:
-    """Parse title/price/timestamp/phone from alert message text + DB seen_listing."""
-    result = {"title": "N/A", "price": "N/A", "timestamp": "N/A", "phone": "", "scraped_data": {}}
-    if msg and msg.text:
-        for line in msg.text.splitlines():
-            if "Վերնագիր:" in line:
-                result["title"] = line.split(":", 1)[-1].strip()
-            elif "Գին:" in line:
-                result["price"] = line.split(":", 1)[-1].strip()
-            elif "Տեղադրված:" in line:
-                result["timestamp"] = line.split(":", 1)[-1].strip()
-            elif "Հեռ.:" in line:
-                result["phone"] = line.split(":", 1)[-1].strip()
-    seen_item = await database.get_seen_listing(user_id, listing_id)
-    if seen_item:
-        result["scraped_data"] = {
-            "title": seen_item.title,
-            "price": seen_item.price,
-            "link": seen_item.link,
-            "image_url": seen_item.image_url,
-            "timestamp": seen_item.timestamp_str,
-            "phone": seen_item.phone or "",
-        }
-    return result
-
-
-@dp.callback_query(F.data.startswith("pdf_client_"))
-async def cb_pdf_client(callback: CallbackQuery) -> None:
-    """Generate a white-label (client) PDF brochure for the listing."""
-    await callback.answer("⏳ Պատրաստում ենք PDF-ը...", show_alert=False)
-    listing_id = callback.data.removeprefix("pdf_client_")
-    chat_id = callback.from_user.id
-    msg = callback.message
-
-    # ── Admin-session check (non-blocking) ────────────────────────────────
-    admin_sess = await database.get_listam_session(config.ADMIN_CHAT_ID)
-    if not admin_sess:
-        if callback.from_user.id == config.ADMIN_CHAT_ID:
-            msg_text = (
-                "⚠️ <b>Ձեր List.am սեսիան ավարտվել է կամ բացակայում է։</b>\n\n"
-                "Խնդրում ենք մուտք գործել <b>/login_guide</b> հրամանով։"
-            )
-        else:
-            msg_text = (
-                "⏳ <b>Ժամանակավոր անհասանելի է</b>\n\n"
-                "Հեռախոսահամարի ցուցադրումը PDF-ում այս պահին հասանելի չէ։\n"
-                "Խնդրում ենք փորձել մի փոքր ուշ։"
-            )
-        asyncio.create_task(safe_send_message(chat_id=chat_id, text=msg_text))
-
-    parsed = await _parse_listing_from_message(msg, callback.from_user.id, listing_id)
-    title = parsed["title"]
-    price = parsed["price"]
-    timestamp = parsed["timestamp"]
-    phone = parsed["phone"]
-    scraped_data = parsed["scraped_data"]
-
-    status_msg = await bot.send_message(
-        chat_id=callback.from_user.id,
-        text="⏳ Պատրաստվում է PDF..."
-    )
-    try:
-        pdf_bytes, area_sqm, phone_out, full_address, owner_name = await generate_brochure_pdf(
-            listing_id=listing_id,
-            title=title,
-            price=price,
-            timestamp=timestamp,
-            phone=phone if phone != "N/A" else "",
-            is_agent_version=False,
-            user_id=callback.from_user.id,
-            scraped_data=scraped_data,
-        )
-        phone = phone_out or phone
-        filename = _generate_pdf_filename(full_address, area_sqm, title, "Հաճախորդ")
-        await bot.send_document(
-            chat_id=callback.from_user.id,
-            document=BufferedInputFile(pdf_bytes, filename=filename),
-            caption=f"📄 <b>PDF Brochure</b> — {title}\n📞 <b>Հեռախոս:</b> {phone or 'N/A'}\n<i>Հաճախորդի տարբերակ (white-label)</i>",
-        )
-        # ── Persist to generated_pdfs table ──────────────────────────────────────
-        try:
-            pdf_dir = config.BASE_DIR / "generated_pdfs" / str(callback.from_user.id)
-            pdf_dir.mkdir(parents=True, exist_ok=True)
-            pdf_path = pdf_dir / f"{listing_id}_client.pdf"
-            with open(pdf_path, "wb") as _pf:
-                _pf.write(pdf_bytes)
-            await database.save_generated_pdf(
-                user_id=callback.from_user.id,
-                listing_id=listing_id,
-                version="client",
-                file_path=str(pdf_path),
-                title=title,
-                price=price,
-            )
-        except Exception as _pdf_track_err:
-            logger.warning("[PDF Track] Failed to persist PDF record: %s", _pdf_track_err)
-    except Exception as exc:
-        logger.error("[PDF] Client brochure error for %s: %s", listing_id, exc)
-        await bot.send_message(
-            callback.from_user.id,
-            f"❌ PDF-ի ստեղծումը ձախողվեց։ Խնդրում ենք կրկին փորձել։\n<code>{exc}</code>",
-        )
-    finally:
-        try:
-            await bot.delete_message(chat_id=callback.from_user.id, message_id=status_msg.message_id)
-        except Exception:
-            pass
-
-
-@dp.callback_query(F.data.startswith("pdf_agent_"))
-async def cb_pdf_agent(callback: CallbackQuery) -> None:
-    """Generate a full-detail (agent) PDF brochure for the listing."""
-    await callback.answer("⏳ Պատրաստում ենք PDF-ը...", show_alert=False)
-    listing_id = callback.data.removeprefix("pdf_agent_")
-    chat_id = callback.from_user.id
-    msg = callback.message
-
-    # ── Admin-session check (non-blocking) ────────────────────────────────
-    admin_sess = await database.get_listam_session(config.ADMIN_CHAT_ID)
-    if not admin_sess:
-        if callback.from_user.id == config.ADMIN_CHAT_ID:
-            msg_text = (
-                "⚠️ <b>Ձեր List.am սեսիան ավարտվել է կամ բացակայում է։</b>\n\n"
-                "Խնդրում ենք մուտք գործել <b>/login_guide</b> հրամանով։"
-            )
-        else:
-            msg_text = (
-                "⏳ <b>Ժամանակավոր անհասանելի է</b>\n\n"
-                "Հեռախոսահամարի ցուցադրումը PDF-ում այս պահին հասանելի չէ։\n"
-                "Խնդրում ենք փորձել մի փոքր ուշ։"
-            )
-        asyncio.create_task(safe_send_message(chat_id=chat_id, text=msg_text))
-
-    parsed = await _parse_listing_from_message(msg, callback.from_user.id, listing_id)
-    title = parsed["title"]
-    price = parsed["price"]
-    timestamp = parsed["timestamp"]
-    phone = parsed["phone"]
-    scraped_data = parsed["scraped_data"]
-
-    status_msg = await bot.send_message(
-        chat_id=callback.from_user.id,
-        text="⏳ Պատրաստվում է PDF..."
-    )
-    try:
-        pdf_bytes, area_sqm, phone_out, full_address, owner_name = await generate_brochure_pdf(
-            listing_id=listing_id,
-            title=title,
-            price=price,
-            timestamp=timestamp,
-            phone=phone if phone != "N/A" else "",
-            is_agent_version=True,
-            user_id=callback.from_user.id,
-            scraped_data=scraped_data,
-        )
-        phone = phone_out or phone
-        filename = _generate_pdf_filename(full_address, area_sqm, title, "Գործակալ")
-        await bot.send_document(
-            chat_id=callback.from_user.id,
-            document=BufferedInputFile(pdf_bytes, filename=filename),
-            caption=f"📋 <b>PDF Brochure</b> — {title}\n📞 <b>Հեռախոս:</b> {phone or 'N/A'}\n<i>Գործակալի տարբերակ (մանրամասն)</i>",
-        )
-        # ── Persist to generated_pdfs table ──────────────────────────────────────
-        try:
-            pdf_dir = config.BASE_DIR / "generated_pdfs" / str(callback.from_user.id)
-            pdf_dir.mkdir(parents=True, exist_ok=True)
-            pdf_path = pdf_dir / f"{listing_id}_agent.pdf"
-            with open(pdf_path, "wb") as _pf:
-                _pf.write(pdf_bytes)
-            await database.save_generated_pdf(
-                user_id=callback.from_user.id,
-                listing_id=listing_id,
-                version="agent",
-                file_path=str(pdf_path),
-                title=title,
-                price=price,
-            )
-        except Exception as _pdf_track_err:
-            logger.warning("[PDF Track] Failed to persist PDF record: %s", _pdf_track_err)
-    except Exception as exc:
-        logger.error("[PDF] Agent brochure error for %s: %s", listing_id, exc)
-        await bot.send_message(
-            callback.from_user.id,
-            f"❌ PDF-ի ստեղծումը ձախողվեց։ Խնդրում ենք կրկին փորձել։\n<code>{exc}</code>",
-        )
-    finally:
-        try:
-            await bot.delete_message(chat_id=callback.from_user.id, message_id=status_msg.message_id)
-        except Exception:
-            pass
-
-
-# ── Saved listings / in-memory pending-note state ──────────────────────────────
-
-_pending_notes: dict[int, tuple[int, datetime]] = {}  # user_id -> (saved_listing_id, requested_at)
-
-_NOTE_TIMEOUT_MINUTES = 5
-
-
-@dp.callback_query(F.data.startswith("save_"))
-async def cb_save_listing(callback: CallbackQuery) -> None:
-    """Save a listing snapshot from the alert's seen_listing DB record."""
-    listing_id = callback.data.removeprefix("save_")
-    user_id = callback.from_user.id
-    msg = callback.message
-
-    seen = await database.get_seen_listing(user_id, listing_id)
-    if not seen:
-        await callback.answer("❌ Հայտարարությունը չի գտնվել", show_alert=True)
-        return
-
-    parsed = await _parse_listing_from_message(msg, user_id, listing_id)
-    scraped = parsed["scraped_data"]
-
-    snapshot = {
-        "title":         parsed["title"],
-        "price":         parsed["price"],
-        "full_address":  "N/A",
-        "owner_name":    "Սեփականատեր",
-        "phone":         parsed["phone"] if parsed["phone"] != "N/A" else scraped.get("phone", ""),
-        "timestamp":     parsed["timestamp"],
-        "description":   "",
-        "spec_groups":   [],
-        "gallery_urls":  [scraped.get("image_url")] if scraped.get("image_url") else [],
-    }
-
-    row = await database.save_listing(user_id, listing_id, snapshot)
-
-    new_kb = InlineKeyboardMarkup(inline_keyboard=[
-        [
-            InlineKeyboardButton(text="✅ Պահպանված է", callback_data="noop"),
-            InlineKeyboardButton(text="✏️ Նշում", callback_data=f"note_{row.id}"),
-        ],
-    ])
-
-    try:
-        await callback.message.edit_reply_markup(reply_markup=new_kb)
-    except Exception:
-        pass
-    await callback.answer("✅ Պահպանվեց!", show_alert=False)
-
-
-@dp.callback_query(F.data.startswith("note_"))
-async def cb_ask_note(callback: CallbackQuery) -> None:
-    """Prompt the user to reply with a note for this saved listing."""
-    saved_id_str = callback.data.removeprefix("note_")
-    try:
-        saved_id = int(saved_id_str)
-    except ValueError:
-        await callback.answer("❌ Սխալ հղում", show_alert=True)
-        return
-
-    user_id = callback.from_user.id
-    _pending_notes[user_id] = (saved_id, datetime.now(timezone.utc))
-    await callback.message.answer(
-        "✏️ Խնդրում եմ գրեք Ձեր նշումը այս հայտարարության համար "
-        "(պարզապես ուղարկեք տեքստը որպես պատասխան այս հաղորդագրությանը):"
-    )
-    await callback.answer()
-
-
-@dp.message(F.text & ~F.text.startswith("/"))
-async def handle_saved_listing_note(message: Message) -> None:
-    """Catch replies that provide a note for a previously saved listing."""
-    if not message.from_user:
-        return
-    user_id = message.from_user.id
-    entry = _pending_notes.pop(user_id, None)
-    if entry is None:
-        return
-
-    saved_id, requested_at = entry
-    if datetime.now(timezone.utc) - requested_at > timedelta(minutes=_NOTE_TIMEOUT_MINUTES):
-        logger.debug("[Note] Stale note request for user %d expired — ignored.", user_id)
-        return  # let the message fall through (not consumed as a note)
-
-    note_text = (message.text or "").strip()
-    if not note_text:
-        await message.reply("❌ Նշումը չի կարող դատարկ լինել:")
-        _pending_notes[user_id] = (saved_id, datetime.now(timezone.utc))  # re-arm with fresh timeout
-        return
-
-    ok = await database.update_saved_listing_note(user_id, saved_id, note_text)
-    if ok:
-        await message.reply("✅ Նշումը պահպանվեց!")
-    else:
-        await message.reply("❌ Նշումը պահպանել չհաջողվեց (հայտարարությունը չի գտնվել):")
-
-
-@dp.callback_query(F.data == "noop")
-async def cb_noop(callback: CallbackQuery) -> None:
-    """No-op for disabled buttons."""
-    await callback.answer()
-
-
-# ── /dashboard command — Telegram Mini App ─────────────────────────────────
-
-
-@dp.message(Command("dashboard"))
-async def cmd_dashboard(message: Message) -> None:
-    """Open the WebApp dashboard for saved listings and PDFs."""
-    if not message.from_user:
-        return
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="Բացել Dashboard", web_app=WebAppInfo(url=config.WEBAPP_URL))]
-    ])
-    await message.answer(
-        "📂 <b>Ձեր պահպանված հայտարարությունները և PDF-երը</b>\n\n"
-        "Կարող եք դիտել, ջնջել և ստեղծել PDF բրոշյուրներ:",
-        reply_markup=kb,
-    )
 
 
 @dp.message(Command("commands"))
@@ -1052,93 +565,8 @@ async def cmd_status(message: Message) -> None:
         if stats.get("latest") else "Not yet"
     )
 
-    # Session status line — admin only (granular state via analyze_session)
-    session_line = ""
-    if message.from_user.id == config.ADMIN_CHAT_ID:
-        _sess = await database.get_listam_session(message.from_user.id)
-        _status = "❌ Սեսիան հնացել է / բացակայում է"
-        if _sess:
-            try:
-                _c = json.loads(_sess.cookies_json)
-                _state = analyze_session(_c)
-                if _state.is_fully_valid:
-                    _status = "✅ Սեսիան ակտիվ է"
-                elif not _state.has_u:
-                    _status = "❌ Սեսիան բացակայում է"
-                elif _state.cf_expired:
-                    _status = "⚠️ CF clearance-ը հնացել է (auto-refresh կփորձի)"
-                elif not _state.has_cf_clearance:
-                    _status = "⚠️ CF clearance-ը բացակայում է"
-                else:
-                    _status = "⚠️ Սեսիայի կարգավիճակն անհայտ է"
-            except Exception:
-                pass
-        session_line = f"\n🔑 <b>List.am Session:</b> {_status}"
-
-    await message.answer(
-        "📊 <b>Your Monitoring Status</b>\n\n"
-        f"⏱ <b>Bot uptime:</b> {_uptime_str()}\n"
-        f"🎯 <b>Monitoring:</b> <a href=\"{db_user.target_url}\">{db_user.target_url}</a>\n"
-        f"🗄 <b>Listings seen:</b> {stats['total']}\n"
-        f"🕐 <b>Last alert sent:</b> {latest_str}\n"
-        f"🟢 <b>Active:</b> {'Yes' if db_user.is_active else 'No — send /start to resume'}"
-        f"{session_line}"
-    )
 
 
-@dp.message(Command("session_status"))
-async def cmd_session_status(message: Message) -> None:
-    """Show granular List.am session state (admin only)."""
-    if not message.from_user or message.from_user.id != config.ADMIN_CHAT_ID:
-        return  # silently ignore non-admins
-
-    sess = await database.get_listam_session(message.from_user.id)
-    if not sess:
-        await message.answer(
-            "🔑 <b>List.am Session Status</b>\n\n"
-            "❌ No stored session found.\n"
-            "Use /login_guide to authenticate."
-        )
-        return
-
-    try:
-        cookies = json.loads(sess.cookies_json)
-    except Exception:
-        await message.answer(
-            "🔑 <b>List.am Session Status</b>\n\n"
-            "⚠️ Stored cookies are corrupted.\n"
-            "Use /login_guide to re-authenticate."
-        )
-        return
-
-    state = analyze_session(cookies)
-    ua = sess.user_agent or "(not set)"
-    updated = sess.updated_at.strftime("%Y-%m-%d %H:%M UTC") if sess.updated_at else "N/A"
-
-    # Build status lines
-    valid_icon = "✅" if state.is_fully_valid else "⚠️" if state.has_u else "❌"
-    u_icon = "✅" if state.has_u else "❌"
-    cf_icon = "✅" if state.has_cf_clearance and not state.cf_expired else (
-        "⚠️ Expired" if state.cf_expired else "❌ Missing"
-    )
-
-    status_text = (
-        f"🔑 <b>List.am Session Status</b>\n\n"
-        f"{valid_icon} <b>Valid:</b> {'Yes' if state.is_fully_valid else 'No'}\n"
-        f"{u_icon} <b>'u' cookie:</b> {'Present' if state.has_u else 'Missing'}\n"
-        f"{'✅' if state.has_cf_clearance else '❌'} <b>CF Clearance:</b> {cf_icon}\n"
-        f"🕐 <b>Last updated:</b> {updated}\n"
-        f"🌐 <b>User-Agent:</b> <code>{ua[:60]}{'…' if len(ua) > 60 else ''}</code>"
-    )
-
-    if not state.has_u:
-        status_text += "\n\n⚠️ Session fully expired. Use /login_guide to re-authenticate."
-    elif state.cf_expired or not state.has_cf_clearance:
-        status_text += "\n\n⚠️ CF clearance needs refresh. Auto-refresh will attempt on next scrape/warmup."
-    else:
-        status_text += "\n\n✅ Session is healthy."
-
-    await message.answer(status_text)
 
 
 @dp.message(Command("set_url"))
@@ -1339,42 +767,6 @@ async def scrape_loop() -> None:
             if not users:
                 logger.info("[Loop] No active users — skipping cycle.")
             else:
-                # ── Admin session diagnostic (non-blocking) ─────────────────
-                # Session state is logged for observability but NEVER blocks scraping.
-                # Listings are always delivered; phone numbers may be missing if
-                # session is degraded. One-shot alert only fires for NO_SESSION.
-                global _admin_session_alerted
-                _admin_sess = await database.get_listam_session(config.ADMIN_CHAT_ID)
-                _sess_state = None
-                if _admin_sess:
-                    try:
-                        import json as _j
-                        _c = _j.loads(_admin_sess.cookies_json)
-                        _sess_state = analyze_session(_c)
-                    except Exception:
-                        pass
-                # Derive human-readable state string from SessionState dataclass
-                if _sess_state is None:
-                    _state_str = "NO_DB_RECORD"
-                elif not _sess_state.has_u:
-                    _state_str = "NO_SESSION"
-                elif not _sess_state.has_cf_clearance:
-                    _state_str = "MISSING_CF"
-                elif _sess_state.cf_expired:
-                    _state_str = "CF_EXPIRED"
-                else:
-                    _state_str = "FULLY_VALID"
-                logger.info(
-                    "[Loop] Admin session diagnostic: state=%s",
-                    _state_str,
-                )
-                if (_sess_state is None or not _sess_state.has_u) and not _admin_session_alerted:
-                    _admin_session_alerted = True
-                    asyncio.create_task(safe_send_message(
-                        chat_id=config.ADMIN_CHAT_ID,
-                        text=_SESSION_EXPIRED_ALERT_TEXT,
-                    ))
-
                 # Group users by their target URL
                 url_to_users: dict[str, list] = {}
                 for u in users:
@@ -1401,6 +793,9 @@ async def scrape_loop() -> None:
                     # Each user's delivery runs concurrently; errors are isolated per-user.
                     async def _deliver_to_user(user) -> None:
                         try:
+                            # Resolve filter preference once per cycle
+                            user_filter_mode = getattr(user, "filter_mode", None) or "all"
+
                             # Single batch query to filter all new listing IDs at once
                             listing_ids = [item.listing_id for item in items]
                             new_ids = await database.filter_new_listings(user.chat_id, listing_ids)
@@ -1449,10 +844,14 @@ async def scrape_loop() -> None:
                         for item in user_new_items:
                             try:
                                 # Pre-check: if list page timestamp is present and not recent, skip detail page scrape
-                                if item.timestamp and item.timestamp != "N/A" and not is_timestamp_recent(item.timestamp):
+                                # For 'new_only' users, check only the original posted date (ignore updates/bumps)
+                                pre_check_ts = item.timestamp
+                                if user_filter_mode == "new_only" and pre_check_ts and pre_check_ts != "N/A":
+                                    pre_check_ts = get_posted_timestamp(pre_check_ts)
+                                if pre_check_ts and pre_check_ts != "N/A" and not is_timestamp_recent(pre_check_ts):
                                     logger.info(
-                                        "[Loop] Skipping old listing %s for user %d (ts=%s) [pre-check]",
-                                        item.listing_id, user.chat_id, item.timestamp,
+                                        "[Loop] Skipping old listing %s for user %d (ts=%s, mode=%s) [pre-check]",
+                                        item.listing_id, user.chat_id, pre_check_ts, user_filter_mode,
                                     )
                                     await database.save_seen_listing(
                                         chat_id=user.chat_id,
@@ -1462,17 +861,12 @@ async def scrape_loop() -> None:
                                         link=item.link,
                                         image_url=item.image_url,
                                         timestamp=item.timestamp,
-                                        phone=getattr(item, "phone", ""),
+                                        phone="",
                                     )
                                     continue
 
-                                # Fetch the exact creation/update timestamp from the detail page
-                                list_page_ts = item.timestamp
-                                item.timestamp, item.phone = await scrape_item_details_with_auth(item.listing_id, user.chat_id)
-
-                                # If detail-page timestamp fetch failed, don't treat as "old" —
-                                # fall back to the list-page timestamp we already had.
-                                effective_ts = item.timestamp if item.timestamp and item.timestamp != "N/A" else list_page_ts
+                                # Use list-page timestamp (detail page scraping removed)
+                                effective_ts = item.timestamp if item.timestamp and item.timestamp != "N/A" else None
 
                                 # Always mark as seen so we never re-check this listing
                                 await database.save_seen_listing(
@@ -1483,16 +877,20 @@ async def scrape_loop() -> None:
                                     link=item.link,
                                     image_url=item.image_url,
                                     timestamp=item.timestamp,
-                                    phone=item.phone,
+                                    phone="",
                                 )
 
                                 # Skip alert ONLY if timestamp is present and confirmed old.
                                 # Empty/N/A timestamps mean we couldn't parse the time — treat
                                 # as NEW to avoid silently dropping fresh listings.
-                                if effective_ts and effective_ts != "N/A" and not is_timestamp_recent(effective_ts):
+                                # For 'new_only' users, check only the original posted date (ignore updates/bumps)
+                                check_ts = effective_ts
+                                if user_filter_mode == "new_only" and check_ts and check_ts != "N/A":
+                                    check_ts = get_posted_timestamp(check_ts)
+                                if check_ts and check_ts != "N/A" and not is_timestamp_recent(check_ts):
                                     logger.info(
-                                        "[Loop] Skipping old listing %s for user %d (ts=%s, detail_ts=%s)",
-                                        item.listing_id, user.chat_id, effective_ts, item.timestamp,
+                                        "[Loop] Skipping old listing %s for user %d (ts=%s, detail_ts=%s, mode=%s)",
+                                        item.listing_id, user.chat_id, check_ts, item.timestamp, user_filter_mode,
                                     )
                                     continue
 
@@ -1558,21 +956,15 @@ async def scrape_loop() -> None:
 # ── Startup / Shutdown hooks ──────────────────────────────────────────────────
 
 _scrape_task: Optional[asyncio.Task] = None
-_warmup_task: Optional[asyncio.Task] = None
 
 
 async def on_startup() -> None:
-    global _scrape_task, _warmup_task
+    global _scrape_task
     await database.init_db()
 
-    await bot.set_chat_menu_button(
-        menu_button=MenuButtonWebApp(text="Dashboard", web_app=WebAppInfo(url=config.WEBAPP_URL))
-    )
 
     _cleanup_legacy_cookie_file()
 
-    count = await database.deactivate_all_users()
-    logger.info("Startup: deactivated %d user(s). They must /start to resume.", count)
     logger.info("Multi-user ListBot started. Admin ID: %d", config.ADMIN_CHAT_ID)
 
     try:
@@ -1586,16 +978,12 @@ async def on_startup() -> None:
 
     _scrape_task = asyncio.create_task(scrape_loop())
 
-    import session_warmup
-    _warmup_task = asyncio.create_task(session_warmup.warmup_loop())
 
 
 async def on_shutdown() -> None:
-    global _scrape_task, _warmup_task
+    global _scrape_task
     if _scrape_task:
         _scrape_task.cancel()
-    if _warmup_task:
-        _warmup_task.cancel()
     logger.info("Bot shutting down.")
     try:
         await bot.send_message(config.ADMIN_CHAT_ID, "🛑 <b>ListBot stopped.</b>")

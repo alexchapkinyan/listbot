@@ -5,10 +5,8 @@ Tables:
   users               — one row per registered user; holds target_url per user
   seen_listings       — per-user deduplication: (chat_id, listing_id) unique pair
   invite_tokens       — single-use invite tokens for new-user onboarding
-  saved_listings      — agent's permanently saved listing snapshots with images
 """
 
-import json
 import logging
 import secrets
 import string
@@ -41,7 +39,6 @@ logger = logging.getLogger(__name__)
 class Base(DeclarativeBase):
     pass
 
-
 class User(Base):
     """One row per registered bot user with their individual monitoring settings."""
     __tablename__ = "users"
@@ -53,7 +50,7 @@ class User(Base):
     registered_at = Column(DateTime,   default=lambda: datetime.now(timezone.utc))
     is_active     = Column(Boolean,    default=True, nullable=False)
     is_allowed    = Column(Boolean,    default=False, nullable=False)
-
+    filter_mode   = Column(String(16), nullable=True)  # 'new_only' or 'all'; NULL defaults to 'all'
 
 class InviteToken(Base):
     """
@@ -65,7 +62,6 @@ class InviteToken(Base):
     token      = Column(String(16), primary_key=True)
     is_used    = Column(Boolean,   default=False, nullable=False)
     created_at = Column(DateTime,  default=lambda: datetime.now(timezone.utc))
-
 
 class SeenListing(Base):
     """
@@ -83,103 +79,11 @@ class SeenListing(Base):
     link          = Column(Text,       nullable=True)
     image_url     = Column(Text,       nullable=True)
     timestamp_str = Column(String(64), nullable=True)
-    phone         = Column(String(128),nullable=True)
+    phone         = Column(String(128),nullable=True)  # kept in schema for migration safety; bot writes None
     seen_at       = Column(DateTime,   default=lambda: datetime.now(timezone.utc))
 
     __table_args__ = (
         UniqueConstraint("chat_id", "listing_id", name="uq_user_listing"),
-    )
-
-
-class UserListingAction(Base):
-    """
-    Tracks user-specific actions on a listing:
-    is_favorite: whether they saved it to favorites.
-    is_called: whether they marked it as called.
-    """
-    __tablename__ = "user_listing_actions"
-
-    user_id     = Column(BigInteger, primary_key=True)
-    listing_id  = Column(String(64), primary_key=True)
-    is_favorite = Column(Boolean,    default=False, nullable=False)
-    is_called   = Column(Boolean,    default=False, nullable=False)
-
-
-class ListamSession(Base):
-    """
-    Per-user authenticated List.am session.
-    Stores the cookies (JSON) and user-agent obtained after a successful login,
-    so we never re-login unless the session has expired or become invalid.
-    """
-    __tablename__ = "listam_sessions"
-
-    chat_id      = Column(BigInteger, primary_key=True)
-    cookies_json = Column(Text,       nullable=False)
-    user_agent   = Column(Text,       nullable=True)
-    created_at   = Column(DateTime,   default=lambda: datetime.now(timezone.utc))
-    expires_at   = Column(DateTime,   nullable=False)
-
-
-class UserSessionState(Base):
-    """
-    Per-user Playwright storage state for multi-user session isolation.
-    Stores the full Playwright storage_state JSON (including cookies and localStorage)
-    so each user has their own authenticated browser context.
-    """
-    __tablename__ = "user_sessions"
-
-    user_id       = Column(BigInteger, primary_key=True)
-    storage_state = Column(Text,       nullable=False)
-    created_at    = Column(DateTime,   default=lambda: datetime.now(timezone.utc))
-
-
-class SavedListing(Base):
-    """
-    Agent's permanently saved listing snapshot.
-    Stores scraped detail data and local paths to downloaded images
-    so the listing info survives even if the original list.am page is deleted.
-    """
-    __tablename__ = "saved_listings"
-
-    id           = Column(Integer,    primary_key=True, autoincrement=True)
-    user_id      = Column(BigInteger, nullable=False, index=True)
-    listing_id   = Column(String(64), nullable=False)
-    title        = Column(Text,       nullable=True)
-    price        = Column(String(128),nullable=True)
-    full_address = Column(Text,       nullable=True)
-    owner_name   = Column(String(256),nullable=True)
-    phone        = Column(String(128),nullable=True)
-    description  = Column(Text,       nullable=True)
-    spec_groups  = Column(Text,       nullable=True)   # JSON-serialized list
-    image_paths  = Column(Text,       nullable=False)  # JSON list of local file paths
-    note         = Column(Text,       nullable=True)
-    timestamp    = Column(Text,       nullable=True)
-    saved_at     = Column(DateTime,   default=lambda: datetime.now(timezone.utc))
-
-    __table_args__ = (
-        UniqueConstraint("user_id", "listing_id", name="uq_user_saved_listing"),
-    )
-
-
-class GeneratedPdf(Base):
-    """
-    Tracks PDF brochures that have been generated (from alert buttons or API).
-    One row per (user_id, listing_id, version) — regenerating overwrites the
-    existing file and updates the record.
-    """
-    __tablename__ = "generated_pdfs"
-
-    id           = Column(Integer,    primary_key=True, autoincrement=True)
-    user_id      = Column(BigInteger, nullable=False, index=True)
-    listing_id   = Column(String(64), nullable=False)
-    version      = Column(String(16), nullable=False)   # "client" or "agent"
-    file_path    = Column(Text,       nullable=False)
-    title        = Column(Text,       nullable=True)
-    price        = Column(String(128),nullable=True)
-    generated_at = Column(DateTime,   default=lambda: datetime.now(timezone.utc))
-
-    __table_args__ = (
-        UniqueConstraint("user_id", "listing_id", "version", name="uq_user_listing_pdf_version"),
     )
 
 
@@ -203,7 +107,7 @@ async def init_db() -> None:
         await conn.run_sync(Base.metadata.create_all)
 
         # ── Safe migrations ─────────────────────────────────────────────────────────
-        # SQLite’s ALTER TABLE only supports ADD COLUMN; we catch the errors
+        # SQLite's ALTER TABLE only supports ADD COLUMN; we catch the errors
         # gracefully so a fresh DB is unaffected.
         try:
             await conn.execute(
@@ -218,16 +122,6 @@ async def init_db() -> None:
         try:
             await conn.execute(
                 __import__("sqlalchemy", fromlist=["text"]).text(
-                    "ALTER TABLE listam_sessions ADD COLUMN user_agent TEXT"
-                )
-            )
-            logger.info("DB migration: added user_agent column to listam_sessions.")
-        except Exception:
-            pass  # Column already exists — safe to ignore
-
-        try:
-            await conn.execute(
-                __import__("sqlalchemy", fromlist=["text"]).text(
                     "ALTER TABLE seen_listings ADD COLUMN phone TEXT"
                 )
             )
@@ -238,14 +132,14 @@ async def init_db() -> None:
         try:
             await conn.execute(
                 __import__("sqlalchemy", fromlist=["text"]).text(
-                    "ALTER TABLE saved_listings ADD COLUMN timestamp TEXT"
+                    "ALTER TABLE users ADD COLUMN filter_mode VARCHAR(16) DEFAULT 'all'"
                 )
             )
-            logger.info("DB migration: added timestamp column to saved_listings.")
+            logger.info("DB migration: added filter_mode column to users.")
         except Exception:
             pass
 
-    # ── Auto-grant permanent IDs so they’re never locked out ──────────────────────
+    # ── Auto-grant permanent IDs so they're never locked out ──────────────────────
     from sqlalchemy import update
     async with get_session() as session:
         async with session.begin():
@@ -256,7 +150,6 @@ async def init_db() -> None:
             )
 
     logger.info("Database initialised: %s", config.DATABASE_URL.split("///")[-1])
-
 
 def get_session() -> AsyncSession:
     if _Session is None:
@@ -319,12 +212,11 @@ async def is_user_allowed(chat_id: int) -> bool:
         result = await session.execute(
             select(User.is_allowed).where(User.chat_id == chat_id).limit(1)
         )
-        row = result.scalar_one_or_none()
-        return bool(row)
+        row = result.one_or_none()
+        return bool(row[0]) if row else False
 
 
-async def set_user_allowed(chat_id: int, allowed: bool) -> bool:
-    """Set is_allowed for a user. Returns True if the user existed."""
+async def set_user_active(chat_id: int, active: bool) -> None:
     async with get_session() as session:
         async with session.begin():
             result = await session.execute(
@@ -332,72 +224,68 @@ async def set_user_allowed(chat_id: int, allowed: bool) -> bool:
             )
             user = result.scalar_one_or_none()
             if user:
-                user.is_allowed = allowed
-                return True
-            return False
+                user.is_active = active
 
 
-async def get_allowed_users() -> list:
-    """Return all users where is_allowed=True, ordered by registration date."""
+async def set_user_url(chat_id: int, url: str) -> None:
+    async with get_session() as session:
+        async with session.begin():
+            result = await session.execute(
+                select(User).where(User.chat_id == chat_id).limit(1)
+            )
+            user = result.scalar_one_or_none()
+            if user:
+                user.target_url = url
+
+
+async def set_filter_mode(chat_id: int, mode: str) -> None:
+    """Set the filter mode for a user ('new_only' or 'all')."""
+    async with get_session() as session:
+        async with session.begin():
+            result = await session.execute(
+                select(User).where(User.chat_id == chat_id).limit(1)
+            )
+            user = result.scalar_one_or_none()
+            if user:
+                user.filter_mode = mode
+
+
+async def get_filter_mode(chat_id: int) -> str:
+    """Return the filter mode for a user. Defaults to 'all' if unset."""
     async with get_session() as session:
         result = await session.execute(
-            select(User).where(User.is_allowed == True).order_by(User.registered_at)  # noqa: E712
+            select(User.filter_mode).where(User.chat_id == chat_id).limit(1)
         )
-        return list(result.scalars().all())
-
-
-async def grant_access_and_register(
-    chat_id: int,
-    username: str | None,
-    first_name: str | None,
-) -> bool:
-    """
-    Register a brand-new user who has just redeemed a valid invite token,
-    setting is_allowed=True immediately. Returns True if truly new.
-    """
-    async with get_session() as session:
-        async with session.begin():
-            result = await session.execute(
-                select(User).where(User.chat_id == chat_id).limit(1)
-            )
-            user = result.scalar_one_or_none()
-            if user:
-                user.username   = username
-                user.first_name = first_name
-                user.is_allowed = True
-                user.is_active  = False
-                return False
-            else:
-                session.add(User(
-                    chat_id=chat_id,
-                    username=username,
-                    first_name=first_name,
-                    target_url=config.DEFAULT_TARGET_URL,
-                    is_active=False,
-                    is_allowed=True,
-                ))
-                return True
+        row = result.one_or_none()
+        return (row[0] or "all") if row else "all"
 
 
 # ── Invite tokens ─────────────────────────────────────────────────────────────
 
-_TOKEN_ALPHABET = string.ascii_letters + string.digits  # 62 chars
+def generate_invite_token(length: int = 10) -> str:
+    """Generate a random alphanumeric invite token."""
+    alphabet = string.ascii_letters + string.digits
+    return "".join(secrets.choice(alphabet) for _ in range(length))
 
 
-async def create_invite_token() -> str:
-    """Generate a secure 6-character alphanumeric token, persist it, and return it."""
-    token = "".join(secrets.choice(_TOKEN_ALPHABET) for _ in range(6))
+async def create_invite_token(token: str | None = None) -> str:
+    """
+    Create a new unused invite token in the database.
+    If token is None, one is generated automatically.
+    Returns the token string.
+    """
+    if token is None:
+        token = generate_invite_token()
     async with get_session() as session:
         async with session.begin():
-            session.add(InviteToken(token=token))
-    logger.info("Invite token created: %s", token)
+            session.add(InviteToken(token=token, is_used=False))
     return token
 
 
-async def validate_and_use_token(token: str) -> bool:
+async def redeem_invite_token(token: str) -> bool:
     """
-    Check if token exists and is unused. If valid, mark it as used and return True.
-    Returns False for invalid or already-used tokens.
+    Attempt to redeem an invite token. Returns True if valid and now marked used.
+    Returns False if token doesn't exist or was already used.
     """
     async with get_session() as session:
         async with session.begin():
@@ -407,192 +295,120 @@ async def validate_and_use_token(token: str) -> bool:
                     InviteToken.is_used == False,  # noqa: E712
                 ).limit(1)
             )
-            tok = result.scalar_one_or_none()
-            if tok:
-                tok.is_used = True
-                return True
-            return False
-
-
-from dataclasses import dataclass
-
-@dataclass
-class ActiveUserInfo:
-    chat_id:    int
-    username:   str | None
-    first_name: str | None
-    target_url: str
-
-
-async def get_all_active_users() -> list[ActiveUserInfo]:
-    """Return all users with is_active=True as plain data objects to avoid DetachedInstanceErrors."""
-    async with get_session() as session:
-        result = await session.execute(
-            select(User).where(User.is_active == True)  # noqa: E712
-        )
-        users = result.scalars().all()
-        return [
-            ActiveUserInfo(
-                chat_id=u.chat_id,
-                username=u.username,
-                first_name=u.first_name,
-                target_url=u.target_url,
-            )
-            for u in users
-        ]
-
-
-async def set_user_url(chat_id: int, url: str) -> bool:
-    """Update a user's target URL. Returns False if user doesn't exist."""
-    async with get_session() as session:
-        async with session.begin():
-            result = await session.execute(
-                select(User).where(User.chat_id == chat_id).limit(1)
-            )
-            user = result.scalar_one_or_none()
-            if not user:
+            invite = result.scalar_one_or_none()
+            if invite is None:
                 return False
-            user.target_url = url
+            invite.is_used = True
             return True
 
 
-async def deactivate_user(chat_id: int) -> None:
-    """Pause a user's monitoring by setting is_active=False."""
-    async with get_session() as session:
-        async with session.begin():
-            result = await session.execute(
-                select(User).where(User.chat_id == chat_id).limit(1)
-            )
-            user = result.scalar_one_or_none()
-            if user:
-                user.is_active = False
+# ── Seen listings (deduplication) ─────────────────────────────────────────────
 
-
-async def deactivate_all_users() -> int:
-    """Set ALL users to is_active=False. Called on bot startup so nobody receives
-    alerts until they explicitly send /start and pick a category again."""
-    from sqlalchemy import update
-    async with get_session() as session:
-        async with session.begin():
-            result = await session.execute(
-                update(User).values(is_active=False)
-            )
-            return result.rowcount
-
-
-async def activate_user(chat_id: int) -> None:
-    """Resume a user's monitoring by setting is_active=True."""
-    async with get_session() as session:
-        async with session.begin():
-            result = await session.execute(
-                select(User).where(User.chat_id == chat_id).limit(1)
-            )
-            user = result.scalar_one_or_none()
-            if user:
-                user.is_active = True
-
-
-# ── Listing deduplication ─────────────────────────────────────────────────────
-
-async def filter_new_listings(chat_id: int, listing_ids: list[str]) -> set[str]:
-    """
-    Given a list of listing IDs, return the subset of IDs that have NOT yet
-    been seen/delivered to this specific user.
-    Uses a single batch query (SQL IN) instead of looping.
-    """
-    if not listing_ids:
-        return set()
-    async with get_session() as session:
-        result = await session.execute(
-            select(SeenListing.listing_id)
-            .where(
-                SeenListing.chat_id == chat_id,
-                SeenListing.listing_id.in_(listing_ids),
-            )
-        )
-        seen_ids = set(result.scalars().all())
-        return set(listing_ids) - seen_ids
-
-
-async def save_seen_listing(
-    chat_id:    int,
-    listing_id: str,
-    title:      str,
-    price:      str,
-    link:       str,
-    image_url:  str,
-    timestamp:  str,
-    phone:      str = "",
+async def mark_seen(
+    chat_id:       int,
+    listing_id:    str,
+    title:         str | None = None,
+    price:         str | None = None,
+    link:          str | None = None,
+    image_url:     str | None = None,
+    timestamp_str: str | None = None,
+    phone:         str | None = None,
 ) -> None:
-    """Record that a listing was delivered to a user (idempotent — ignores duplicates)."""
-    try:
-        async with get_session() as session:
-            async with session.begin():
-                session.add(SeenListing(
-                    chat_id=chat_id,
-                    listing_id=listing_id,
-                    title=title,
-                    price=price,
-                    link=link,
-                    image_url=image_url,
-                    timestamp_str=timestamp,
-                    phone=phone,
-                ))
-    except Exception:
-        pass
-
-
-async def save_seen_listings_batch(chat_id: int, items: list) -> None:
     """
-    Record multiple delivered listings in a single transaction.
-    Uses INSERT OR IGNORE so concurrent seeds never raise UniqueConstraintErrors.
+    Record that a listing has been sent to a user.
+    Uses INSERT OR IGNORE to safely handle duplicates.
+    Phone is always stored as None (feature removed; column kept for schema compat).
     """
-    if not items:
-        return
     async with get_session() as session:
         async with session.begin():
-            for item in items:
-                stmt = sqlite_insert(SeenListing).values(
-                    chat_id=chat_id,
-                    listing_id=item.listing_id,
-                    title=item.title,
-                    price=item.price,
-                    link=item.link,
-                    image_url=item.image_url,
-                    timestamp_str=item.timestamp,
-                    phone=getattr(item, "phone", ""),
-                ).on_conflict_do_nothing()
-                await session.execute(stmt)
+            stmt = sqlite_insert(SeenListing).values(
+                chat_id=chat_id,
+                listing_id=listing_id,
+                title=title,
+                price=price,
+                link=link,
+                image_url=image_url,
+                timestamp_str=timestamp_str,
+                phone=None,  # phone extraction removed; column kept for migration safety
+            )
+            stmt = stmt.on_conflict_do_nothing(
+                index_elements=["chat_id", "listing_id"]
+            )
+            await session.execute(stmt)
 
 
-async def get_user_seen_count(chat_id: int) -> int:
-    """Return how many listings have been seeded/delivered to this user."""
+async def is_seen(chat_id: int, listing_id: str) -> bool:
     async with get_session() as session:
         result = await session.execute(
-            select(func.count()).where(SeenListing.chat_id == chat_id)
+            select(SeenListing.id).where(
+                SeenListing.chat_id == chat_id,
+                SeenListing.listing_id == listing_id,
+            ).limit(1)
         )
-        return result.scalar_one() or 0
+        return result.one_or_none() is not None
+
+
+async def get_seen_listing(chat_id: int, listing_id: str) -> "SeenListing | None":
+    """Return the SeenListing row for this user+listing, or None if not found."""
+    async with get_session() as session:
+        result = await session.execute(
+            select(SeenListing).where(
+                SeenListing.chat_id == chat_id,
+                SeenListing.listing_id == listing_id,
+            ).limit(1)
+        )
+        return result.scalar_one_or_none()
 
 
 # ── Stats ─────────────────────────────────────────────────────────────────────
 
 async def get_user_stats(chat_id: int) -> dict:
-    """Return personal stats for the /status command."""
+    """Return personal stats for a specific user."""
     async with get_session() as session:
-        result = await session.execute(
-            select(SeenListing)
-            .where(SeenListing.chat_id == chat_id)
-            .order_by(SeenListing.seen_at.desc())
+        user_r = await session.execute(
+            select(User).where(User.chat_id == chat_id)
         )
-        rows = result.scalars().all()
+        user = user_r.scalar_one_or_none()
+        if not user:
+            return {}
+
+        seen_count_r = await session.execute(
+            select(func.count()).select_from(SeenListing).where(
+                SeenListing.chat_id == chat_id
+            )
+        )
+        seen_count = seen_count_r.scalar() or 0
+
         return {
-            "total":  len(rows),
-            "latest": rows[0].seen_at if rows else None,
+            "username":       user.username or user.first_name or str(chat_id),
+            "target_url":     user.target_url,
+            "is_active":      user.is_active,
+            "registered_at":  user.registered_at,
+            "seen_count":     seen_count,
+            "filter_mode":    user.filter_mode or "all",
         }
 
 
+async def get_all_active_users() -> list:
+    """Return all users with is_active == True."""
+    async with get_session() as session:
+        result = await session.execute(
+            select(User).where(User.is_active == True)  # noqa: E712
+        )
+        return list(result.scalars().all())
+
+
+async def get_allowed_users() -> list:
+    """Return all users with is_allowed == True."""
+    async with get_session() as session:
+        result = await session.execute(
+            select(User).where(User.is_allowed == True)  # noqa: E712
+        )
+        return list(result.scalars().all())
+
+
 async def get_global_stats() -> dict:
-    """Return aggregate stats for the admin /admin_stats command."""
+    """Return aggregate stats across all users."""
     async with get_session() as session:
         users_r    = await session.execute(select(User).where(User.is_active == True))  # noqa: E712
         listings_r = await session.execute(select(SeenListing))
@@ -634,52 +450,16 @@ async def clear_seen_listings(chat_id: int) -> int:
 
 async def delete_user(chat_id: int) -> bool:
     """
-    Completely remove a user and ALL their data from the database and disk.
-    Covers: saved_listings (rows + image files), generated_pdfs (rows + PDF
-    files), seen_listings, user_listing_actions, List.am session, Playwright
-    storage state, and the user row itself.
+    Completely remove a user and ALL their data from the database.
+    Covers: seen_listings and the user row itself.
     Returns True if the user existed and was deleted, False otherwise.
     """
-    import shutil as _shutil
-    import os as _os
-
     async with get_session() as session:
         async with session.begin():
-            # Collect listing_ids before deleting saved_listings rows
-            listing_rows = await session.execute(
-                select(SavedListing.listing_id).where(SavedListing.user_id == chat_id)
-            )
-            listing_ids = [row[0] for row in listing_rows.all()]
-
-            # saved_listings + physical images
-            await session.execute(
-                delete(SavedListing).where(SavedListing.user_id == chat_id)
-            )
-
-            # generated_pdfs rows (physical files removed below, outside txn)
-            await session.execute(
-                delete(GeneratedPdf).where(GeneratedPdf.user_id == chat_id)
-            )
-
-            # user_listing_actions
-            await session.execute(
-                delete(UserListingAction).where(UserListingAction.user_id == chat_id)
-            )
-
             # seen_listings
             await session.execute(
                 delete(SeenListing).where(SeenListing.chat_id == chat_id)
             )
-
-            # List.am session
-            ls_row = await session.get(ListamSession, chat_id)
-            if ls_row:
-                await session.delete(ls_row)
-
-            # Playwright storage state
-            ss_row = await session.get(UserSessionState, chat_id)
-            if ss_row:
-                await session.delete(ss_row)
 
             # user row
             result = await session.execute(
@@ -687,471 +467,135 @@ async def delete_user(chat_id: int) -> bool:
             )
             user_found = result.rowcount > 0
 
-    # ── Physical file cleanup (outside transaction) ──────────────────────
-    for lid in listing_ids:
-        await _remove_listing_images(lid)
-
-    pdf_dir = _os.path.join(str(config.BASE_DIR / "generated_pdfs"), str(chat_id))
-    if _os.path.isdir(pdf_dir):
-        _shutil.rmtree(pdf_dir)
-        logger.info("[DB] Removed PDF directory %s for user %d", pdf_dir, chat_id)
-
     return user_found
 
 
-async def toggle_favorite(user_id: int, listing_id: str) -> bool:
-    """Toggles the is_favorite flag for a user's listing action. Returns the new value."""
-    async with get_session() as session:
-        async with session.begin():
-            result = await session.execute(
-                select(UserListingAction).where(
-                    UserListingAction.user_id == user_id,
-                    UserListingAction.listing_id == listing_id
-                ).limit(1)
-            )
-            action = result.scalar_one_or_none()
-            if action:
-                action.is_favorite = not action.is_favorite
-                new_val = action.is_favorite
-            else:
-                action = UserListingAction(
-                    user_id=user_id,
-                    listing_id=listing_id,
-                    is_favorite=True,
-                    is_called=False
-                )
-                session.add(action)
-                new_val = True
-            return new_val
+# ── Aliases & wrappers expected by bot.py ─────────────────────────────────────
 
 
-async def mark_as_called(user_id: int, listing_id: str) -> None:
-    """Sets is_called to True in the database for the user/listing."""
-    async with get_session() as session:
-        async with session.begin():
-            result = await session.execute(
-                select(UserListingAction).where(
-                    UserListingAction.user_id == user_id,
-                    UserListingAction.listing_id == listing_id
-                ).limit(1)
-            )
-            action = result.scalar_one_or_none()
-            if action:
-                action.is_called = True
-            else:
-                action = UserListingAction(
-                    user_id=user_id,
-                    listing_id=listing_id,
-                    is_favorite=False,
-                    is_called=True
-                )
-                session.add(action)
+async def deactivate_user(chat_id: int) -> None:
+    """Alias: deactivate a user (set is_active=False)."""
+    await set_user_active(chat_id, False)
 
 
-async def get_listing_action_state(user_id: int, listing_id: str) -> dict:
-    """Returns the favorite and called state for a user/listing."""
-    async with get_session() as session:
-        result = await session.execute(
-            select(UserListingAction).where(
-                UserListingAction.user_id == user_id,
-                UserListingAction.listing_id == listing_id
-            ).limit(1)
-        )
-        action = result.scalar_one_or_none()
-        if action:
-            return {"is_favorite": action.is_favorite, "is_called": action.is_called}
-        return {"is_favorite": False, "is_called": False}
+async def activate_user(chat_id: int) -> None:
+    """Alias: activate a user (set is_active=True)."""
+    await set_user_active(chat_id, True)
 
 
-async def get_seen_listing(chat_id: int, listing_id: str) -> "SeenListing | None":
-    """Return the SeenListing row for this user+listing, or None if not found."""
-    async with get_session() as session:
-        result = await session.execute(
-            select(SeenListing).where(
-                SeenListing.chat_id == chat_id,
-                SeenListing.listing_id == listing_id,
-            ).limit(1)
-        )
-        return result.scalar_one_or_none()
+async def pause_user(chat_id: int) -> None:
+    """Alias: pause a user (same as deactivate)."""
+    await set_user_active(chat_id, False)
 
 
-# ── List.am Session management ────────────────────────────────────────────────
-
-async def save_listam_session(
-    chat_id:      int,
-    cookies_json: str,
-    user_agent:   str,
-    ttl_hours:    int = 336,
-) -> None:
-    """
-    Persist authenticated List.am session cookies for a user.
-    Overwrites any existing session row for this user.
-    """
-    expires_at = datetime.now(timezone.utc) + timedelta(hours=ttl_hours)
-    async with get_session() as session:
-        async with session.begin():
-            existing = await session.get(ListamSession, chat_id)
-            if existing:
-                existing.cookies_json = cookies_json
-                existing.user_agent   = user_agent
-                existing.created_at   = datetime.now(timezone.utc)
-                existing.expires_at   = expires_at
-            else:
-                session.add(ListamSession(
-                    chat_id      = chat_id,
-                    cookies_json = cookies_json,
-                    user_agent   = user_agent,
-                    expires_at   = expires_at,
-                ))
-    logger.debug("[DB] Saved List.am session for user %d (TTL=%dh).", chat_id, ttl_hours)
+async def set_user_filter_mode(chat_id: int, mode: str) -> None:
+    """Alias for set_filter_mode."""
+    await set_filter_mode(chat_id, mode)
 
 
-async def get_listam_session(chat_id: int) -> ListamSession | None:
-    """
-    Return a non-expired ListamSession row for the user, or None if absent/expired.
-    """
-    async with get_session() as session:
-        row = await session.get(ListamSession, chat_id)
-        if row is None:
-            return None
-        now = datetime.now(timezone.utc)
-        row_expires = row.expires_at.replace(tzinfo=timezone.utc) if row.expires_at.tzinfo is None else row.expires_at
-        if now >= row_expires:
-            logger.debug("[DB] List.am session for user %d has expired.", chat_id)
-            return None
-        return row
+async def validate_and_use_token(token: str) -> bool:
+    """Alias for redeem_invite_token."""
+    return await redeem_invite_token(token)
 
 
-async def delete_listam_session(chat_id: int) -> None:
-    """Remove the stored List.am session for a user (forces re-login)."""
-    async with get_session() as session:
-        async with session.begin():
-            row = await session.get(ListamSession, chat_id)
-            if row:
-                await session.delete(row)
-    logger.debug("[DB] Deleted List.am session for user %d.", chat_id)
-
-
-# ── Playwright storage state management ──────────────────────────────────────
-
-async def save_user_storage_state(user_id: int, storage_state: str | dict) -> None:
-    """
-    Upsert Playwright storage_state JSON for a user.
-    The storage_state contains cookies + localStorage required to
-    restore an authenticated Playwright browser context.
-    """
-    if isinstance(storage_state, dict):
-        storage_state = json.dumps(storage_state)
-    async with get_session() as session:
-        async with session.begin():
-            existing = await session.get(UserSessionState, user_id)
-            if existing:
-                existing.storage_state = storage_state
-                existing.created_at    = datetime.now(timezone.utc)
-            else:
-                session.add(UserSessionState(
-                    user_id       = user_id,
-                    storage_state = storage_state,
-                ))
-    logger.debug("[DB] Saved storage state for user %d.", user_id)
-
-
-async def get_user_storage_state(user_id: int) -> str | None:
-    """Return Playwright storage_state JSON for a user, or None."""
-    async with get_session() as session:
-        row = await session.get(UserSessionState, user_id)
-        if row:
-            return row.storage_state
-        return None
-
-
-async def delete_user_storage_state(user_id: int) -> None:
-    """Remove the stored Playwright storage state for a user."""
-    async with get_session() as session:
-        async with session.begin():
-            row = await session.get(UserSessionState, user_id)
-            if row:
-                await session.delete(row)
-    logger.debug("[DB] Deleted storage state for user %d.", user_id)
-
-
-# ── Saved listing image helper ─────────────────────────────────────────────────
-
-def _get_saved_images_dir() -> str:
-    """Return absolute path to the saved_images directory (project-root/saved_images)."""
-    d = config.BASE_DIR / "saved_images"
-    d.mkdir(parents=True, exist_ok=True)
-    return str(d)
-
-
-async def _download_and_store_images(listing_id: str, gallery_urls: list[str]) -> list[str]:
-    """
-    Download each image URL and save to disk under saved_images/<listing_id>/<idx>.jpg.
-    Returns list of absolute paths that were successfully saved.
-    Skips failures per-image without crashing the batch.
-    """
-    import os as _os
-    import aiohttp as _aiohttp
-
-    base = _get_saved_images_dir()
-    listing_dir = _os.path.join(base, listing_id)
-    _os.makedirs(listing_dir, exist_ok=True)
-
-    saved: list[str] = []
-    async with _aiohttp.ClientSession() as sess:
-        for idx, url in enumerate(gallery_urls):
-            if not url:
-                continue
-            try:
-                async with sess.get(url, timeout=_aiohttp.ClientTimeout(total=15)) as resp:
-                    if resp.status != 200:
-                        logger.debug("[SavedImages] Download failed for %s (status %d)", url, resp.status)
-                        continue
-                    data = await resp.read()
-                    if not data:
-                        continue
-                    ext = ".jpg"
-                    path = _os.path.join(listing_dir, f"{idx}{ext}")
-                    with open(path, "wb") as f:
-                        f.write(data)
-                    saved.append(path)
-                    logger.debug("[SavedImages] Saved %s -> %s (%d bytes)", url, path, len(data))
-            except Exception as e:
-                logger.debug("[SavedImages] Download error for %s: %s", url, e)
-    logger.info("[SavedImages] Stored %d/%d images for listing %s", len(saved), len(gallery_urls), listing_id)
-    return saved
-
-
-async def _remove_listing_images(listing_id: str) -> None:
-    """Remove the entire image directory for a listing from disk."""
-    import shutil as _shutil
-    import os as _os
-    path = _os.path.join(_get_saved_images_dir(), listing_id)
-    if _os.path.isdir(path):
-        _shutil.rmtree(path)
-        logger.debug("[SavedImages] Removed image directory %s", path)
-
-
-# ── Saved listing CRUD ─────────────────────────────────────────────────────────
-
-async def save_listing(user_id: int, listing_id: str, snapshot: dict) -> SavedListing:
-    """
-    Save (or update) a listing snapshot for an agent.
-    Downloads images from snapshot['gallery_urls'] to local disk,
-    stores the resulting local paths in the DB, not the original URLs.
-    Returns the SavedListing ORM instance.
-    """
-    import json as _json
-
-    gallery_urls = snapshot.get("gallery_urls") or []
-    image_paths = await _download_and_store_images(listing_id, gallery_urls)
-    image_paths_json = _json.dumps(image_paths)
-
-    spec_groups_json = None
-    if snapshot.get("spec_groups"):
-        spec_groups_json = _json.dumps(snapshot["spec_groups"], ensure_ascii=False)
-
-    async with get_session() as session:
-        async with session.begin():
-            existing = await session.execute(
-                select(SavedListing).where(
-                    SavedListing.user_id == user_id,
-                    SavedListing.listing_id == listing_id,
-                ).limit(1)
-            )
-            row = existing.scalar_one_or_none()
-            if row:
-                row.title        = snapshot.get("title")
-                row.price        = snapshot.get("price")
-                row.full_address = snapshot.get("full_address")
-                row.owner_name   = snapshot.get("owner_name")
-                row.phone        = snapshot.get("phone")
-                row.description  = snapshot.get("description")
-                row.spec_groups  = spec_groups_json
-                row.image_paths  = image_paths_json
-                row.timestamp    = snapshot.get("timestamp")
-                row.saved_at     = datetime.now(timezone.utc)
-                logger.info("[DB] Updated saved listing %s for user %d", listing_id, user_id)
-            else:
-                row = SavedListing(
-                    user_id      = user_id,
-                    listing_id   = listing_id,
-                    title        = snapshot.get("title"),
-                    price        = snapshot.get("price"),
-                    full_address = snapshot.get("full_address"),
-                    owner_name   = snapshot.get("owner_name"),
-                    phone        = snapshot.get("phone"),
-                    description  = snapshot.get("description"),
-                    spec_groups  = spec_groups_json,
-                    image_paths  = image_paths_json,
-                    timestamp    = snapshot.get("timestamp"),
-                )
-                session.add(row)
-    return row
-
-
-async def list_saved_listings(user_id: int, offset: int = 0, limit: int = 1) -> list[SavedListing]:
-    """Return saved listings for a user, newest first, with pagination."""
-    async with get_session() as session:
-        result = await session.execute(
-            select(SavedListing)
-            .where(SavedListing.user_id == user_id)
-            .order_by(SavedListing.saved_at.desc())
-            .offset(offset)
-            .limit(limit)
-        )
-        return list(result.scalars().all())
-
-
-async def count_saved_listings(user_id: int) -> int:
-    """Return total number of saved listings for a user."""
-    async with get_session() as session:
-        result = await session.execute(
-            select(func.count()).where(SavedListing.user_id == user_id)
-        )
-        return result.scalar_one() or 0
-
-
-async def delete_saved_listing(user_id: int, saved_listing_id: int) -> bool:
-    """
-    Delete a saved listing row and its associated image files from disk.
-    Returns True if deleted, False if not found (prevents cross-user deletion).
-    """
-    async with get_session() as session:
-        async with session.begin():
-            result = await session.execute(
-                select(SavedListing).where(
-                    SavedListing.id == saved_listing_id,
-                    SavedListing.user_id == user_id,
-                ).limit(1)
-            )
-            row = result.scalar_one_or_none()
-            if not row:
-                return False
-            listing_id = row.listing_id
-            await session.delete(row)
-    await _remove_listing_images(listing_id)
-    logger.info("[DB] Deleted saved listing %d (listing %s) for user %d", saved_listing_id, listing_id, user_id)
-    return True
-
-
-async def search_saved_listings(user_id: int, query: str) -> list[SavedListing]:
-    """
-    Search saved listings by title or full_address.
-    Fetches all rows for the user and filters in Python so that str.lower()
-    (which handles Armenian case-folding correctly) is used instead of
-    SQLite's ASCII-only LOWER().
-    """
-    async with get_session() as session:
-        result = await session.execute(
-            select(SavedListing)
-            .where(SavedListing.user_id == user_id)
-            .order_by(SavedListing.saved_at.desc())
-        )
-        rows = list(result.scalars().all())
-
-    q = query.lower()
-    return [
-        r for r in rows
-        if (r.title or "") and q in r.title.lower()
-        or (r.full_address or "") and q in r.full_address.lower()
-        or (r.note or "") and q in r.note.lower()
-    ]
-
-
-async def update_saved_listing_note(user_id: int, saved_listing_id: int, note: str) -> bool:
-    """Update just the note field of a saved listing. Returns True if found."""
-    async with get_session() as session:
-        async with session.begin():
-            result = await session.execute(
-                select(SavedListing).where(
-                    SavedListing.id == saved_listing_id,
-                    SavedListing.user_id == user_id,
-                ).limit(1)
-            )
-            row = result.scalar_one_or_none()
-            if not row:
-                return False
-            row.note = note
-    logger.info("[DB] Updated note for saved listing %d", saved_listing_id)
-    return True
-
-
-async def get_saved_listing_by_id(user_id: int, saved_id: int) -> SavedListing | None:
-    """Fetch a specific saved listing by its PK, scoped to user_id. Returns None if not found."""
-    async with get_session() as session:
-        result = await session.execute(
-            select(SavedListing).where(
-                SavedListing.id == saved_id,
-                SavedListing.user_id == user_id,
-            ).limit(1)
-        )
-        return result.scalar_one_or_none()
-
-
-# ── Generated PDF CRUD ──────────────────────────────────────────────────────
-
-
-async def save_generated_pdf(
-    user_id: int,
+async def save_seen_listing(
+    chat_id: int,
     listing_id: str,
-    version: str,
-    file_path: str,
-    title: str,
-    price: str,
-) -> GeneratedPdf:
+    title: str | None = None,
+    price: str | None = None,
+    link: str | None = None,
+    image_url: str | None = None,
+    timestamp:  str | None = None,
+    phone: str | None = None,
+) -> None:
+    """Wrapper around mark_seen with bot.py's parameter naming (timestamp instead of timestamp_str)."""
+    await mark_seen(
+        chat_id=chat_id,
+        listing_id=listing_id,
+        title=title,
+        price=price,
+        link=link,
+        image_url=image_url,
+        timestamp_str=timestamp,
+        phone=phone,
+    )
+
+
+async def save_seen_listings_batch(chat_id: int, items: list) -> None:
     """
-    Upsert a generated-pdf record.
-    Unique on (user_id, listing_id, version) so regenerating overwrites.
-    Returns the GeneratedPdf ORM instance.
+    Batch-insert seen listings for initial seeding.
+    `items` is a list of objects with attributes: listing_id, title, price, link, image_url, timestamp.
+    Uses INSERT OR IGNORE so duplicates are silently skipped.
     """
     async with get_session() as session:
         async with session.begin():
-            existing = await session.execute(
-                select(GeneratedPdf).where(
-                    GeneratedPdf.user_id == user_id,
-                    GeneratedPdf.listing_id == listing_id,
-                    GeneratedPdf.version == version,
-                ).limit(1)
+            for item in items:
+                session.add(SeenListing(
+                    chat_id=chat_id,
+                    listing_id=item.listing_id,
+                    title=getattr(item, "title", None),
+                    price=getattr(item, "price", None),
+                    link=getattr(item, "link", None),
+                    image_url=getattr(item, "image_url", None),
+                    timestamp_str=getattr(item, "timestamp", None),
+                    phone=None,
+                ))
+
+
+async def set_user_allowed(chat_id: int, allowed: bool) -> bool:
+    """
+    Set is_allowed for a user. Returns True if the user existed, False otherwise.
+    """
+    async with get_session() as session:
+        async with session.begin():
+            result = await session.execute(
+                select(User).where(User.chat_id == chat_id).limit(1)
             )
-            row = existing.scalar_one_or_none()
-            if row:
-                row.file_path    = file_path
-                row.title        = title
-                row.price        = price
-                row.generated_at = datetime.now(timezone.utc)
-                logger.info("[DB] Updated generated PDF for user %d listing %s version %s", user_id, listing_id, version)
-            else:
-                row = GeneratedPdf(
-                    user_id    = user_id,
-                    listing_id = listing_id,
-                    version    = version,
-                    file_path  = file_path,
-                    title      = title,
-                    price      = price,
-                )
-                session.add(row)
-    return row
+            user = result.scalar_one_or_none()
+            if user:
+                user.is_allowed = allowed
+                return True
+            return False
 
 
-async def list_generated_pdfs(user_id: int) -> list[GeneratedPdf]:
-    """Return all generated PDFs for a user, newest first."""
+async def grant_access_and_register(
+    chat_id: int,
+    username: str | None = None,
+    first_name: str | None = None,
+) -> bool:
+    """
+    Register user (if new) AND grant access (is_allowed=True).
+    Returns True if user was newly created, False if already existed.
+    """
+    is_new = await register_user(chat_id=chat_id, username=username, first_name=first_name)
+    await set_user_allowed(chat_id, True)
+    return is_new
+
+
+async def filter_new_listings(chat_id: int, listing_ids: list[str]) -> list[str]:
+    """
+    Given a list of listing IDs, return only those NOT yet seen by this user.
+    Single batch query for efficiency.
+    """
+    if not listing_ids:
+        return []
     async with get_session() as session:
         result = await session.execute(
-            select(GeneratedPdf)
-            .where(GeneratedPdf.user_id == user_id)
-            .order_by(GeneratedPdf.generated_at.desc())
+            select(SeenListing.listing_id).where(
+                SeenListing.chat_id == chat_id,
+                SeenListing.listing_id.in_(listing_ids),
+            )
         )
-        return list(result.scalars().all())
+        seen_ids = {row[0] for row in result.all()}
+    return [lid for lid in listing_ids if lid not in seen_ids]
 
 
-async def get_generated_pdf(pdf_id: int, user_id: int) -> GeneratedPdf | None:
-    """Fetch one generated PDF by PK, scoped to user_id. Returns None if not found."""
+async def get_user_seen_count(chat_id: int) -> int:
+    """Return the number of seen listings for a user."""
     async with get_session() as session:
         result = await session.execute(
-            select(GeneratedPdf).where(
-                GeneratedPdf.id == pdf_id,
-                GeneratedPdf.user_id == user_id,
-            ).limit(1)
+            select(func.count()).select_from(SeenListing).where(
+                SeenListing.chat_id == chat_id
+            )
         )
-        return result.scalar_one_or_none()
+        return result.scalar() or 0

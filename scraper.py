@@ -111,8 +111,6 @@ class ListingItem:
     link:       str
     image_url:  str
     timestamp:  str
-    phone:      str  = ""    # Seller's phone number (from detail page)
-    is_agency:  bool = False  # True when the listing belongs to a real-estate agency
 
 
 # ── Proxy support ─────────────────────────────────────────────────────────────
@@ -214,9 +212,12 @@ def _parse_html(html: str) -> list[ListingItem]:
         full_link = clean_href if clean_href.startswith("http") else urljoin(BASE_URL, clean_href)
 
         # ── Agency filter ────────────────────────────────────────────────────
-        # list.am marks agency ads with <span class="ge4"> inside the card.
-        # Skip agency listings — only private owners are forwarded.
-        if card.select_one(".ge4"):
+        # Match on visible text, not on a specific (unstable) CSS class.
+        # list.am has silently renamed the agency class before (.ge4 → .ge3),
+        # breaking the filter with zero errors. Text is far more stable.
+        card_text = card.get_text(" ", strip=True)
+        if "Գործակալ" in card_text or "Agency" in card_text:
+            logger.debug("[Scraper] Skipping agency listing %s", lid)
             continue
 
         # Title
@@ -263,7 +264,6 @@ def _parse_html(html: str) -> list[ListingItem]:
             link=full_link,
             image_url=img_src,
             timestamp=timestamp,
-            is_agency=False,
         ))
 
     return items
@@ -273,34 +273,11 @@ def _parse_html(html: str) -> list[ListingItem]:
 
 async def _scrape_flaresolverr(url: str, proxy: Optional[str], return_cookies: bool = False, user_id: int = 0) -> tuple:
     """Route request through a FlareSolverr container to handle Turnstile JS."""
-    # Load per-user cookies from database instead of shared file
-    fs_cookies: list = []
-    if user_id:
-        try:
-            sess = await _db.get_listam_session(config.ADMIN_CHAT_ID)
-            if sess:
-                import json as _json
-                fs_cookies = _json.loads(sess.cookies_json)
-                logger.debug("[FlareSolverr] Loaded %d cookies from DB for admin.", len(fs_cookies))
-        except Exception as e:
-            logger.debug("[FlareSolverr] Failed to load DB cookies for user %d: %s", user_id, e)
-
     payload = {
         "cmd": "request.get",
         "url": url,
         "maxTimeout": 60000,
     }
-    if fs_cookies:
-        payload["cookies"] = [
-            {
-                "name": c["name"],
-                "value": c["value"],
-                "domain": c.get("domain", ".list.am").lstrip("."),
-                "path": c.get("path", "/"),
-            }
-            for c in fs_cookies
-            if "list.am" in c.get("domain", "")
-        ]
 
     if proxy:
         payload["proxy"] = {"url": proxy}
@@ -397,52 +374,12 @@ async def _scrape_playwright(url: str, proxy: Optional[str], user_id: int = 0) -
                             timezone_id="Asia/Yerevan",
                         )
                     else:
-                        # Fallback: try listam_sessions cookies
-                        if user_id:
-                            try:
-                                sess = await _db.get_listam_session(config.ADMIN_CHAT_ID)
-                                if sess:
-                                    import json as _json
-                                    fallback_cookies = _json.loads(sess.cookies_json)
-                                    context = await browser.new_context(
-                                        user_agent="Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-                                        viewport={"width": 1280, "height": 800},
-                                        locale="en-US",
-                                        timezone_id="Asia/Yerevan",
-                                    )
-                                    pw_cookies = [
-                                        {
-                                            "name": c["name"],
-                                            "value": c["value"],
-                                            "domain": c.get("domain", ".list.am"),
-                                            "path": c.get("path", "/"),
-                                        }
-                                        for c in fallback_cookies
-                                    ]
-                                    await context.add_cookies(pw_cookies)
-                                    logger.debug("[Playwright] Fallback: injected %d cookies from listam_sessions.", len(pw_cookies))
-                                else:
-                                    context = await browser.new_context(
-                                        user_agent="Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-                                        viewport={"width": 1280, "height": 800},
-                                        locale="en-US",
-                                        timezone_id="Asia/Yerevan",
-                                    )
-                            except Exception as e:
-                                logger.debug("[Playwright] Fallback cookie load failed for user %d: %s", user_id, e)
-                                context = await browser.new_context(
-                                    user_agent="Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-                                    viewport={"width": 1280, "height": 800},
-                                    locale="en-US",
-                                    timezone_id="Asia/Yerevan",
-                                )
-                        else:
-                            context = await browser.new_context(
-                                user_agent="Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-                                viewport={"width": 1280, "height": 800},
-                                locale="en-US",
-                                timezone_id="Asia/Yerevan",
-                            )
+                        context = await browser.new_context(
+                            user_agent="Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+                            viewport={"width": 1280, "height": 800},
+                            locale="en-US",
+                            timezone_id="Asia/Yerevan",
+                        )
 
                     # Inject standard stealth scripts
                     await context.add_init_script("""
@@ -464,31 +401,6 @@ async def _scrape_playwright(url: str, proxy: Optional[str], user_id: int = 0) -
                     await asyncio.sleep(random.uniform(1.0, 2.5))
 
                     html = await page.content()
-
-                    # ── Self-refresh: persist refreshed session cookies/state ──
-                    try:
-                        fresh_cookies = await context.cookies()
-                        fresh_names = {c.get("name", "") for c in fresh_cookies}
-                        if "u" in fresh_names or "st" in fresh_names:
-                            import json as _json
-                            cookie_list = [
-                                {
-                                    "name": c.get("name", ""),
-                                    "value": c.get("value", ""),
-                                    "domain": c.get("domain", ".list.am"),
-                                    "path": c.get("path", "/"),
-                                }
-                                for c in fresh_cookies
-                            ]
-                            _ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
-                            await _db.save_listam_session(config.ADMIN_CHAT_ID, _json.dumps(cookie_list), _ua, ttl_hours=336)
-                            storage_state = await context.storage_state()
-                            await _db.save_user_storage_state(config.ADMIN_CHAT_ID, storage_state)
-                            logger.debug("[Playwright] Session self-refresh persisted for admin.")
-                        else:
-                            logger.debug("[Playwright] Session self-refresh skipped — no 'u'/'st' cookie in context.")
-                    except Exception as _save_err:
-                        logger.warning("[Playwright] Session self-refresh save failed (non-fatal): %s", _save_err)
 
                     await _safe_close_playwright(context, browser)
 
@@ -512,31 +424,13 @@ async def _scrape_playwright(url: str, proxy: Optional[str], user_id: int = 0) -
 
 async def _scrape_curl_cffi(url: str, proxy: Optional[str], user_id: int = 0) -> tuple[int, str]:
     """Direct HTTP request using Chrome TLS fingerprinted client."""
-    import json as _json
-
     proxies = {"http": proxy, "https": proxy} if proxy else None
-    
-    # Load per-user cookies from database instead of shared file
-    fs_cookies: list = []
-    if user_id:
-        try:
-            sess = await _db.get_listam_session(config.ADMIN_CHAT_ID)
-            if sess:
-                fs_cookies = _json.loads(sess.cookies_json)
-                logger.debug("[curl_cffi] Loaded %d cookies from DB for admin.", len(fs_cookies))
-        except Exception as e:
-            logger.debug("[curl_cffi] Failed to load DB cookies for user %d: %s", user_id, e)
 
     async with AsyncSession(impersonate="chrome124") as session:
-        if fs_cookies:
-            cookie_dict = {c["name"]: c["value"] for c in fs_cookies}
-            session.cookies.update(cookie_dict)
-            logger.debug("[curl_cffi] Injected %d cookies into session.", len(cookie_dict))
-
         # Pre-warm homepage session cookies
         await session.get(BASE_URL, timeout=15, proxies=proxies)
         await asyncio.sleep(random.uniform(1.5, 3.0))
-        
+
         headers = {
             "Accept-Language": "en-US,en;q=0.9,hy;q=0.8",
             "Referer": BASE_URL + "/",
@@ -549,51 +443,6 @@ async def _scrape_curl_cffi(url: str, proxy: Optional[str], user_id: int = 0) ->
 
 async def scrape_listings(url: str, user_id: int | None = None) -> list[ListingItem]:
     """Scrapes list.am with configured engines and returns parsed listings."""
-    # ── Check if we can bypass FlareSolverr using a saved user session ─────────
-    if user_id:
-        try:
-            import json as _json
-            import database as _db
-            from curl_cffi.requests import AsyncSession as CurlSession
-            
-            _sess = await _db.get_listam_session(config.ADMIN_CHAT_ID)
-            if _sess:
-                cookies = _json.loads(_sess.cookies_json)
-                names = {c.get("name", "") for c in cookies}
-                if ("u" in names or "st" in names) and "cf_clearance" in names:
-                    logger.info("[Scraper] Found valid admin session. Attempting direct bypass...")
-                    cookie_dict = {c["name"]: c["value"] for c in cookies}
-                    proxy = proxy_cycler.current()
-                    
-                    proxies = None
-                    if proxy:
-                        proxies = {"http": proxy, "https": proxy}
-                        
-                    async with CurlSession(impersonate="chrome124") as s:
-                        s.cookies.update(cookie_dict)
-                        resp = await asyncio.wait_for(
-                            s.get(
-                                url,
-                                timeout=15,
-                                headers={
-                                    "User-Agent": _sess.user_agent or "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-                                    "Referer": "https://www.list.am/",
-                                }
-                            ),
-                            timeout=18
-                        )
-                        if resp.status_code == 200 and not _is_blocked(resp.status_code, resp.text):
-                            items = _parse_html(resp.text)
-                            if items:
-                                logger.info("[Scraper] Direct bypass succeeded! Parsed %d listings.", len(items))
-                                return items
-                        logger.warning(
-                            "[Scraper] Direct bypass returned HTTP %d/blocked. Falling back to FlareSolverr/Playwright.",
-                            resp.status_code
-                        )
-        except Exception as bypass_exc:
-            logger.warning("[Scraper] Direct bypass check failed: %s. Falling back.", bypass_exc)
-
     backoff = config.CF_BACKOFF_BASE
     
     for attempt in range(1, config.CF_MAX_RETRIES + 1):
@@ -686,180 +535,10 @@ async def scrape_listings(url: str, user_id: int | None = None) -> list[ListingI
     return []
 
 
-def _extract_timestamp_from_html(html: str) -> str:
-    """Parse an item detail page's HTML and return formatted timestamp strings (supports AM/RU/EN)."""
-    soup = BeautifulSoup(html, "lxml")
-    # Try footer div first, then full-page text
-    footer = soup.find('div', class_='footer')
-    text = footer.get_text(separator=' ', strip=True) if footer else ""
-    if not text:
-        text = soup.get_text(separator=' ', strip=True)
-
-    # Multi-lingual regex patterns matching posted and updated times.
-    # Armenian keywords may use punctuation ՝ or word է as separator;
-    # "updated" appears as both Թարմացվել and Թարմացված in the wild.
-    posted_pattern = r"(?:Տեղադրված\s*[՝է]|Размещено|Posted)\s*([\d\.\s,:]+|այսօր,\s*[\d:]+|сегодня,\s*[\d:]+|today,\s*[\d:]+|երեկ,\s*[\d:]+|вчера,\s*[\d:]+|yesterday,\s*[\d:]+)"
-    updated_pattern = r"(?:(?:Թարմացվել|Թարմացված)\s*[՝է]|Обновлено|Updated)\s*([\d\.\s,:]+|այսօր,\s*[\d:]+|сегодня,\s*[\d:]+|today,\s*[\d:]+|երեկ,\s*[\d:]+|вчера,\s*[\d:]+|yesterday,\s*[\d:]+)"
-
-    posted_match = re.search(posted_pattern, text, re.IGNORECASE)
-    updated_match = re.search(updated_pattern, text, re.IGNORECASE)
-
-    posted = posted_match.group(1).strip() if posted_match else ""
-    updated = updated_match.group(1).strip() if updated_match else ""
-
-    # Strip any trailing labels that can leak
-    for kw in ["Թարմացվել", "Обновлено", "Updated"]:
-        if kw in posted:
-            posted = posted.split(kw)[0].strip()
-
-    parts = []
-    if posted:
-        parts.append(f"Տեղադրված՝ {posted}")
-    if updated:
-        parts.append(f"Թարմացված՝ {updated}")
-    return " | ".join(parts) if parts else "N/A"
-
-
-def _parse_phone_from_html(html: str) -> str:
-    """
-    Parse a /rtam HTML response snippet into a formatted phone string.
-    Shared between the direct curl_cffi path and the FlareSolverr path.
-    """
-    soup = BeautifulSoup(html, "lxml")
-
-    tel_links = soup.select("a[href^='tel:']")
-    numbers = []
-    for a in tel_links:
-        raw = a.get("href", "").replace("tel:", "").strip()
-        if raw and re.match(r"[\d\+\(\)]{6,}", raw):
-            numbers.append(raw)
-
-    if numbers:
-        formatted = []
-        for n in numbers:
-            digits = re.sub(r"\D", "", n)
-            if digits.startswith("0") and len(digits) == 9:
-                n = f"+374 {digits[1:3]} {digits[3:6]}-{digits[6:]}"
-            elif digits.startswith("374") and len(digits) == 11:
-                n = f"+{digits[:3]} {digits[3:5]} {digits[5:8]}-{digits[8:]}"
-            formatted.append(n)
-        return " / ".join(formatted)
-
-    text_el = soup.select_one(".phone-number-section, .phone-number, .phn")
-    if text_el:
-        text = text_el.get_text(strip=True)
-        m = re.search(r"[\d\(\)\+\-\s]{7,18}", text)
-        if m:
-            return m.group(0).strip()
-
-    return ""
-
-
-async def _fetch_phone_for_listing(listing_id: str, session) -> str:
-    """
-    Fetch the seller's phone number via list.am's AJAX phone-reveal endpoint.
-
-    list.am loads phone numbers dynamically: clicking "Զանգահարել" triggers
-    GET /rtam?i={id}&_rtt=1  which returns an HTML snippet containing
-      <a href="tel:XXXXXXXXX" class="phone-number">...</a>
-    We extract the number from the tel: href or from the visible text.
-    """
-    url = f"https://www.list.am/rtam?i={listing_id}&_rtt=1"
-    headers = {
-        "Referer":           f"https://www.list.am/item/{listing_id}",
-        "X-Requested-With":  "XMLHttpRequest",
-        "Accept":            "text/html, */*",
-    }
-    try:
-        r = await asyncio.wait_for(
-            session.get(url, headers=headers, timeout=8),
-            timeout=10,
-        )
-        if r.status_code != 200 or not r.text:
-            snippet = (r.text or "")[:300]
-            logger.warning(
-                "[Scraper] Phone fetch for %s returned status=%s len=%d. Snippet: %s",
-                listing_id, r.status_code, len(r.text or ""), snippet,
-            )
-            return ""
-        return _parse_phone_from_html(r.text)
-
-    except Exception as e:
-        logger.debug("[Scraper] Phone fetch failed for %s: %s", listing_id, e)
-    return ""
-
-
-async def _fetch_phone_via_flaresolverr(listing_id: str) -> str:
-    """Fetch phone via FlareSolverr (Cloudflare-bypassed). Falls back to "" on failure."""
-    url = f"https://www.list.am/rtam?i={listing_id}&_rtt=1"
-    referer = f"https://www.list.am/item/{listing_id}"
-
-    fs_cookies: list = []
-    try:
-        sess = await _db.get_listam_session(config.ADMIN_CHAT_ID)
-        if sess:
-            import json as _json
-            fs_cookies = _json.loads(sess.cookies_json)
-    except Exception as e:
-        logger.debug("[FlareSolverr] Phone fetch: failed to load cookies: %s", e)
-
-    payload = {
-        "cmd": "request.get",
-        "url": url,
-        "headers": {
-            "Referer":           referer,
-            "X-Requested-With":  "XMLHttpRequest",
-            "Accept":            "text/html, */*",
-        },
-        "maxTimeout": 30000,
-    }
-    if fs_cookies:
-        payload["cookies"] = [
-            {
-                "name": c["name"],
-                "value": c["value"],
-                "domain": c.get("domain", ".list.am").lstrip("."),
-                "path": c.get("path", "/"),
-            }
-            for c in fs_cookies
-            if "list.am" in c.get("domain", "")
-        ]
-
-    try:
-        async with _BROWSER_CONCURRENCY:
-            async with aiohttp.ClientSession() as session:
-                async with session.post(config.FLARESOLVERR_URL, json=payload, timeout=40) as resp:
-                    data = await resp.json()
-                    if data.get("status") == "ok":
-                        solution = data.get("solution", {})
-                        status_code = solution.get("status", 200)
-                        html = solution.get("response", "")
-                        if status_code == 200 and html:
-                            phone = _parse_phone_from_html(html)
-                            if phone:
-                                logger.info("[FlareSolverr] Phone fetch for %s succeeded via FS", listing_id)
-                                return phone
-                            logger.warning(
-                                "[FlareSolverr] Phone fetch for %s: FS returned empty/no phone. html_len=%d html_snippet=%s",
-                                listing_id, len(html), html[:400],
-                            )
-                        else:
-                            logger.warning(
-                                "[FlareSolverr] Phone fetch for %s: FS returned status=%s html_len=%d html_snippet=%s",
-                                listing_id, status_code, len(html), html[:200],
-                            )
-                    else:
-                        logger.warning("[FlareSolverr] Phone fetch for %s: FS status not ok: %s",
-                                     listing_id, data.get("message"))
-    except Exception as e:
-        logger.warning("[FlareSolverr] Phone fetch for %s failed: %s", listing_id, e)
-    return ""
-
-
 def is_timestamp_recent(timestamp_str: str, max_age_minutes: int = 6) -> bool:
     """
     Check if the timestamp string indicates a listing updated or posted in the last 6 minutes.
-    Supports AM/RU/EN time strings normalized by _extract_timestamp_from_html.
+    Supports AM/RU/EN time strings (e.g. "Տեղադրված՝ 01.07.2026, 20:29").
     """
     if not timestamp_str or timestamp_str == "N/A":
         return False
@@ -929,527 +608,24 @@ def is_timestamp_recent(timestamp_str: str, max_age_minutes: int = 6) -> bool:
     return False
 
 
-
-async def scrape_item_details(listing_id: str, user_id: int = 0) -> tuple[str, str]:
+def get_posted_timestamp(timestamp_str: str) -> str:
     """
-    Fetch an individual listing page and return (timestamp, phone).
+    Extract only the original posted date from a timestamp string.
+    Ignores 'updated' / 'Թարմացված' parts.
 
-    Strategy:
-      1. curl_cffi fast path — gets timestamp from item page HTML and phone
-         from the /rtam AJAX endpoint (both in one session, concurrently).
-      2. FlareSolverr / Playwright slow path — only for the timestamp if the
-         fast path fails; phone is always fetched via /rtam directly.
+    Example:
+        "Տեղադրված՝ 24.02.2026 | Թարմացված՝ 17.08.2026, 12:20"
+        → "Տեղադրված՝ 24.02.2026"
+
+        "Տեղադրված՝ 21.08.2026, 14:30"
+        → "Տեղադրված՝ 21.08.2026, 14:30"
     """
-    url = f"https://www.list.am/item/{listing_id}"
+    if not timestamp_str or timestamp_str == "N/A":
+        return timestamp_str
 
-    # ── Fast path via curl_cffi ──────────────────────────────────────────────
-    try:
-        from curl_cffi.requests import AsyncSession as CurlSession
-        async with CurlSession(impersonate="chrome124") as s:
-            # Fetch detail page (timestamp) and AJAX phone endpoint concurrently
-            page_resp, phone = await asyncio.gather(
-                asyncio.wait_for(s.get(url, timeout=10), timeout=12),
-                _fetch_phone_for_listing(listing_id, s),
-            )
-            
-            logger.debug("[Scraper] Fast path page_resp status_code: %s, len(page_resp.text): %s", page_resp.status_code, len(page_resp.text or ""))
-            logger.debug("[Scraper] Fast path phone returned, is empty? %s", bool(not phone))
+    # Extract only the "Տեղադրված" part, stop at "|" if present
+    if "Տեղադրված՝" in timestamp_str:
+        posted_part = timestamp_str.split("Տեղադրված՝")[1].split("|")[0].strip()
+        return f"Տեղադրված՝ {posted_part}"
 
-            if page_resp.status_code == 200 and len(page_resp.text or "") > 500:
-                ts = _extract_timestamp_from_html(page_resp.text)
-                logger.debug(
-                    "[Scraper] Details for %s via curl_cffi: ts=%s phone=%s",
-                    listing_id, ts, phone or "n/a"
-                )
-                return ts, phone
-    except Exception as e:
-        logger.debug("[Scraper] curl_cffi details fetch failed for %s: %s", listing_id, e)
-
-    # ── Slow path for timestamp; phone always via direct AJAX ─────────────────
-    timestamp = "N/A"
-    phone     = ""
-    try:
-        proxy = proxy_cycler.current()
-        _masked_proxy = None
-        if proxy:
-            from urllib.parse import urlparse
-            try:
-                _p_url = urlparse(proxy)
-                _masked_proxy = f"{_p_url.scheme}://{_p_url.hostname}:{_p_url.port}" if _p_url.hostname else "***"
-            except Exception:
-                _masked_proxy = "***"
-        logger.debug("[Scraper] Slow path starting method: %s, proxy: %s", "flaresolverr" if config.FLARESOLVERR_URL else "playwright", _masked_proxy)
-        
-        if config.FLARESOLVERR_URL:
-            try:
-                status, html = await _scrape_flaresolverr(url, proxy, user_id=user_id)
-            except (asyncio.TimeoutError, aiohttp.ClientError) as exc:
-                logger.error("[Scraper] FlareSolverr connection error in detail fetch: %s", exc)
-                status, html = 0, ""
-        else:
-            status, html = await _scrape_playwright(url, proxy, user_id=user_id)
-            
-        logger.debug("[Scraper] Slow path method returned status: %s, len(html): %s", status, len(html or ""))
-
-        if status in (200, 201) and html:
-            timestamp = _extract_timestamp_from_html(html)
-            try:
-                from curl_cffi.requests import AsyncSession as CurlSession
-                async with CurlSession(impersonate="chrome124") as s:
-                    if proxy:
-                        s.proxies = {"http": proxy, "https": proxy}
-                    phone = await _fetch_phone_for_listing(listing_id, s)
-                    logger.debug("[Scraper] Slow path phone fetch returned, is empty? %s", bool(not phone))
-            except Exception as phone_err:
-                logger.debug("[Scraper] Phone fetch failed for %s in slow path: %s", listing_id, phone_err)
-            logger.debug(
-                "[Scraper] Details for %s via slow path: ts=%s phone=%s",
-                listing_id, timestamp, phone or "n/a"
-            )
-    except Exception as e:
-        logger.warning("[Scraper] Failed to fetch details for %s: %s", listing_id, e)
-
-    return timestamp, phone
-
-
-# ── Session Refresh Helper ────────────────────────────────────────────────────
-
-async def refresh_cf_clearance(user_id: int) -> bool:
-    """
-    Attempt to refresh an expired cf_clearance cookie using FlareSolverr or
-    Playwright against list.am's homepage.
-
-    On success the updated cookies are persisted back to the database and
-    ``True`` is returned.  Returns ``False`` on any failure.
-    """
-    import json as _json
-    from auth import analyze_session
-
-    logger.info("[Scraper] Attempting cf_clearance auto-refresh for user %d...", user_id)
-
-    try:
-        sess = await _db.get_listam_session(user_id)
-        if not sess:
-            logger.warning("[Scraper] No stored session for user %d — cannot refresh.", user_id)
-            return False
-
-        old_cookies = _json.loads(sess.cookies_json)
-        state = analyze_session(old_cookies)
-        if not state.has_u:
-            logger.warning("[Scraper] Cannot refresh cf_clearance — 'u' cookie missing.")
-            return False
-
-        # Try FlareSolverr first (fastest, no browser overhead)
-        new_html = None
-        new_cookies = None
-        if config.FLARESOLVERR_URL:
-            try:
-                status, html = await _scrape_flaresolverr(BASE_URL, proxy=None, user_id=user_id)
-                if status == 200 and html and not _is_blocked(status, html):
-                    new_html = html
-                    logger.info("[Scraper] cf_clearance refresh via FlareSolverr succeeded.")
-            except Exception as fs_exc:
-                logger.debug("[Scraper] FlareSolverr refresh failed: %s", fs_exc)
-
-        # Fallback to Playwright if FlareSolverr didn't work
-        if new_html is None:
-            try:
-                status, html = await _scrape_playwright(BASE_URL, proxy=None, user_id=user_id)
-                if status == 200 and html and not _is_blocked(status, html):
-                    new_html = html
-                    logger.info("[Scraper] cf_clearance refresh via Playwright succeeded.")
-            except Exception as pw_exc:
-                logger.debug("[Scraper] Playwright refresh failed: %s", pw_exc)
-
-        if new_html is None:
-            logger.warning("[Scraper] cf_clearance auto-refresh failed — all engines blocked.")
-            return False
-
-        # Extract cf_clearance from the successful response.
-        # For FlareSolverr the cookies come embedded; for Playwright we'd need
-        # the context cookies.  Since both engines solve the challenge, we can
-        # re-fetch cookies via a lightweight curl_cffi request that carries the
-        # solved cf_clearance implicitly through the engine's session.
-        # However, the simplest reliable approach: re-parse from a fresh
-        # FlareSolverr/Playwright call that returns Set-Cookie headers.
-        # For now, we trust the engine solved it and update the DB timestamp
-        # by performing one authenticated request with the existing u cookie
-        # through the engine that just succeeded.
-
-        # Persist refreshed session — mark cf_clearance as refreshed by
-        # updating the stored cookies with a fresh cf_clearance value.
-        # The actual cookie value was set by the solving engine; we extract
-        # it from a follow-up request.
-        try:
-            from curl_cffi.requests import AsyncSession as CurlSession
-            cookie_dict = {c["name"]: c["value"] for c in old_cookies}
-            async with CurlSession(impersonate="chrome124") as s:
-                s.cookies.update(cookie_dict)
-                resp = await asyncio.wait_for(
-                    s.get(
-                        BASE_URL,
-                        timeout=15,
-                        headers={"User-Agent": config.STANDARD_UA},
-                    ),
-                    timeout=18,
-                )
-                # Check if cf_clearance was set/updated
-                for cookie_name, cookie_val in s.cookies.items():
-                    if cookie_name == "cf_clearance":
-                        # Update the cookie in our list
-                        updated = False
-                        for c in old_cookies:
-                            if c.get("name") == "cf_clearance":
-                                c["value"] = cookie_val
-                                updated = True
-                                break
-                        if not updated:
-                            old_cookies.append({
-                                "name": "cf_clearance",
-                                "value": cookie_val,
-                                "domain": ".list.am",
-                                "path": "/",
-                            })
-                        logger.info("[Scraper] cf_clearance refreshed successfully.")
-                        await _db.save_listam_session(
-                            user_id=user_id,
-                            cookies_json=_json.dumps(old_cookies),
-                            user_agent=sess.user_agent or config.STANDARD_UA,
-                        )
-                        return True
-        except Exception as verify_exc:
-            logger.debug("[Scraper] Post-refresh verification failed: %s", verify_exc)
-
-        # Even without extracting the exact value, the engine solved the
-        # challenge. Save what we have so the warmup loop doesn't retry
-        # immediately.
-        await _db.save_listam_session(
-            user_id=user_id,
-            cookies_json=_json.dumps(old_cookies),
-            user_agent=sess.user_agent or config.STANDARD_UA,
-        )
-        logger.info("[Scraper] cf_clearance refresh completed (value may be cached by engine).")
-        return True
-
-    except Exception as exc:
-        logger.error("[Scraper] cf_clearance refresh error: %s", exc, exc_info=True)
-        return False
-
-
-# ── Phone Fetch via Playwright (extracted helper) ─────────────────────────────
-
-async def _fetch_phone_via_playwright(
-    listing_id: str,
-    cookies: list,
-    user_agent: str | None = None,
-) -> str:
-    """
-    Use Playwright with stored cookies to click the phone-reveal button
-    on a list.am item page and extract the seller's phone number.
-
-    Returns the phone string, or "" on failure.
-    """
-    url = f"https://www.list.am/item/{listing_id}"
-    ua = user_agent or config.STANDARD_UA
-
-    pw_cookies = []
-    for c in cookies:
-        pw_c = {
-            "name":   c.get("name", ""),
-            "value":  c.get("value", ""),
-            "domain": c.get("domain", ".list.am"),
-            "path":   c.get("path", "/"),
-        }
-        if "httpOnly" in c:
-            pw_c["httpOnly"] = c["httpOnly"]
-        if "secure" in c:
-            pw_c["secure"] = c["secure"]
-        pw_cookies.append(pw_c)
-
-    for attempt in range(1, 3):
-        try:
-            from playwright.async_api import async_playwright
-
-            async with _BROWSER_CONCURRENCY:
-                async with async_playwright() as p:
-                    browser = await p.chromium.launch(
-                        headless=config.HEADLESS,
-                        args=["--disable-blink-features=AutomationControlled"],
-                    )
-                    context = await browser.new_context(
-                        user_agent=ua,
-                        viewport={"width": 1366, "height": 768},
-                        locale="hy-AM",
-                    )
-                    await context.add_cookies(pw_cookies)
-                    page = await context.new_page()
-
-                    try:
-                        await page.goto(url, wait_until="domcontentloaded", timeout=30000)
-                        await page.wait_for_timeout(2000)
-
-                        # Click phone reveal button
-                        phone_btn = page.locator(
-                            "button.show-phone, .show-phone-btn, "
-                            "a.show-phone, [data-action='show-phone'], "
-                            ".phone-show-btn, button:has-text('Հեռախոս'), "
-                            "button:has-text('Показать телефон'), "
-                            "button:has-text('Show phone')"
-                        ).first
-                        if await phone_btn.count() > 0:
-                            await phone_btn.click()
-                            await page.wait_for_timeout(2000)
-
-                        # Extract phone from page content
-                        content = await page.content()
-                        phone_match = re.search(
-                            r'(?:tel:|href="tel:)?\+?374\s*\(?\d{2,3}\)?[\s\-]?\d{2,3}[\s\-]?\d{2,3}',
-                            content,
-                        )
-                        if phone_match:
-                            phone = re.sub(r'[^\d+]', '', phone_match.group())
-                            if len(phone) >= 8:
-                                logger.debug(
-                                    "[Scraper] PW phone for %s: %s", listing_id, phone
-                                )
-                                return phone
-
-                        # Try extracting from visible text elements
-                        phone_el = page.locator(
-                            ".phone-number, .contact-phone, .item-phone, "
-                            "[class*='phone'] span, [class*='phone'] a"
-                        ).first
-                        if await phone_el.count() > 0:
-                            txt = await phone_el.text_content()
-                            if txt:
-                                cleaned = re.sub(r'[^\d+]', '', txt)
-                                if len(cleaned) >= 8:
-                                    logger.debug(
-                                        "[Scraper] PW phone (element) for %s: %s",
-                                        listing_id, cleaned,
-                                    )
-                                    return cleaned
-
-                    finally:
-                        await _safe_close_playwright(context, browser)
-
-        except Exception as pw_exc:
-            logger.debug(
-                "[Scraper] PW phone attempt %d for %s failed: %s",
-                attempt, listing_id, pw_exc,
-            )
-            await asyncio.sleep(1)
-
-    return ""
-
-
-async def scrape_item_details_with_auth(listing_id: str, user_id: int) -> tuple[str, str]:
-    """
-    Fetch timestamp + phone for an individual listing using granular session
-    state analysis.  NEVER blocks alerts — always returns timestamp even if
-    all phone fetch methods fail.
-
-    Phone fetch priority:
-      1. FlareSolverr (if available)
-      2. Playwright with stored cookies (if session has 'u' cookie)
-      3. Unauthenticated curl_cffi AJAX fallback
-
-    If cf_clearance is expired but 'u' cookie exists, attempts auto-refresh
-    via refresh_cf_clearance() before trying phone methods.
-    """
-    import json as _json
-    from auth import analyze_session
-
-    # ── Step 1: Get timestamp via fast curl_cffi path ─────────────────────────
-    timestamp = "N/A"
-    phone = ""
-
-    url = f"https://www.list.am/item/{listing_id}"
-    try:
-        from curl_cffi.requests import AsyncSession as CurlSession
-        async with CurlSession(impersonate="chrome124") as s:
-            page_resp = await asyncio.wait_for(s.get(url, timeout=10), timeout=12)
-            if page_resp.status_code == 200 and len(page_resp.text or "") > 500:
-                timestamp = _extract_timestamp_from_html(page_resp.text)
-    except Exception as e:
-        logger.debug("[Scraper] Auth timestamp fetch failed for %s: %s", listing_id, e)
-
-    # ── Step 1b: Fallback timestamp via FlareSolverr / Playwright ────────────
-    # curl_cffi often gets 403 from Cloudflare; use a browser-based solver to
-    # fetch the same detail page and extract the timestamp.
-    if timestamp == "N/A":
-        logger.debug("[Scraper] curl_cffi returned no timestamp for %s, trying FlareSolverr/Playwright fallback", listing_id)
-        try:
-            proxy = proxy_cycler.current()
-            if config.FLARESOLVERR_URL:
-                status, html = await _scrape_flaresolverr(url, proxy, user_id=user_id)
-            else:
-                status, html = await _scrape_playwright(url, proxy, user_id=user_id)
-
-            if status in (200, 201) and html and len(html) > 500:
-                timestamp = _extract_timestamp_from_html(html)
-                logger.debug(
-                    "[Scraper] Fallback timestamp for %s: %s (via %s)",
-                    listing_id, timestamp,
-                    "FlareSolverr" if config.FLARESOLVERR_URL else "Playwright",
-                )
-            else:
-                logger.debug(
-                    "[Scraper] Fallback page fetch returned status=%s len=%s for %s",
-                    status, len(html or ""), listing_id,
-                )
-        except Exception as fb_exc:
-            logger.debug("[Scraper] Fallback timestamp fetch failed for %s: %s", listing_id, fb_exc)
-
-    # ── Step 2: Load and analyze stored session for this user ─────────────────
-    stored_cookies: list = []
-    stored_ua: str = config.STANDARD_UA
-    session_state = None
-
-    if user_id:
-        try:
-            import database as _db
-            sess = await _db.get_listam_session(user_id)
-            if sess:
-                stored_cookies = _json.loads(sess.cookies_json)
-                if sess.user_agent:
-                    stored_ua = sess.user_agent
-                session_state = analyze_session(stored_cookies)
-                logger.debug(
-                    "[Scraper] Session for user %d: has_u=%s has_cf=%s cf_expired=%s",
-                    user_id, session_state.has_u, session_state.has_cf_clearance,
-                    session_state.cf_expired,
-                )
-        except Exception as ce:
-            logger.warning("[Scraper] Could not load session for user %d: %s", user_id, ce)
-
-    if not session_state or not session_state.has_u:
-        # No usable session — fall back to unauthenticated fast path
-        logger.debug("[Scraper] No valid session for user %d, using unauthenticated phone fetch", user_id)
-        _, phone = await scrape_item_details(listing_id, user_id=user_id)
-        return timestamp, phone
-
-    # ── Step 3: Auto-refresh cf_clearance if expired ──────────────────────────
-    if session_state.cf_expired:
-        logger.info("[Scraper] cf_clearance expired for user %d, attempting auto-refresh...", user_id)
-        refresh_ok = await refresh_cf_clearance(user_id)
-        if refresh_ok:
-            # Reload updated session
-            try:
-                import database as _db
-                sess = await _db.get_listam_session(user_id)
-                if sess:
-                    stored_cookies = _json.loads(sess.cookies_json)
-                    session_state = analyze_session(stored_cookies)
-                    logger.info("[Scraper] Auto-refresh succeeded, session updated.")
-            except Exception:
-                pass
-        else:
-            logger.warning("[Scraper] Auto-refresh failed. Will attempt phone fetch with existing cookies.")
-
-    # ── Step 4: Try phone fetch methods in priority order ─────────────────────
-    # Method A: FlareSolverr (if available)
-    if config.FLARESOLVERR_URL:
-        try:
-            phone = await _fetch_phone_via_flaresolverr(listing_id)
-            if phone:
-                logger.debug("[Scraper] Phone for %s via FlareSolverr: %s", listing_id, phone)
-                return timestamp, phone
-        except Exception as fs_exc:
-            logger.debug("[Scraper] FlareSolverr phone failed for %s: %s", listing_id, fs_exc)
-
-    # Method B: Playwright with stored cookies (if session has u cookie)
-    if session_state and session_state.has_u:
-        try:
-            phone = await _fetch_phone_via_playwright(listing_id, stored_cookies, stored_ua)
-            if phone:
-                logger.debug("[Scraper] Phone for %s via Playwright+cookies: %s", listing_id, phone)
-                return timestamp, phone
-        except Exception as pw_exc:
-            logger.debug("[Scraper] Playwright phone failed for %s: %s", listing_id, pw_exc)
-
-    # Method C: Unauthenticated curl_cffi AJAX (no cookies)
-    try:
-        from curl_cffi.requests import AsyncSession as CurlSession
-        async with CurlSession(impersonate="chrome124") as s:
-            phone = await _fetch_phone_for_listing(listing_id, s)
-            if phone:
-                logger.debug("[Scraper] Phone for %s via unauth AJAX: %s", listing_id, phone)
-                return timestamp, phone
-    except Exception as ajax_exc:
-        logger.debug("[Scraper] Unauth AJAX phone failed for %s: %s", listing_id, ajax_exc)
-
-    # ── Step 5: All phone methods failed — return timestamp only ──────────────
-    logger.warning(
-        "[Scraper] All phone fetch methods failed for %s. Returning timestamp only.",
-        listing_id,
-    )
-    return timestamp, phone
-
-
-def _format_phone_digits(digits: str) -> str:
-    """Format raw digit string into a readable Armenian phone number."""
-    if digits.startswith("0") and len(digits) == 9:
-        return f"+374 {digits[1:3]} {digits[3:6]}-{digits[6:]}"
-    if digits.startswith("374") and len(digits) == 11:
-        return f"+{digits[:3]} {digits[3:5]} {digits[5:8]}-{digits[8:]}"
-    if digits.startswith("7") and len(digits) == 11:
-        return f"+{digits[:1]} {digits[1:4]} {digits[4:7]}-{digits[7:]}"
-    return digits
-
-
-# Keep backward-compat alias so nothing else breaks
-async def scrape_item_timestamp(listing_id: str) -> str:
-    """Deprecated: use scrape_item_details() instead."""
-    ts, _ = await scrape_item_details(listing_id, user_id=0)
-    return ts
-
-
-async def get_account_info(cookies: list) -> Optional[str]:
-    """
-    Perform a lightweight profile check to confirm the session is valid
-    and extract the user's name/email.
-    """
-    from curl_cffi.requests import AsyncSession as CurlSession
-    from bs4 import BeautifulSoup
-
-    cookie_dict = {c["name"]: c["value"] for c in cookies}
-    url = "https://www.list.am/my"
-    
-    try:
-        async with CurlSession(impersonate="chrome124") as s:
-            s.cookies.update(cookie_dict)
-            resp = await asyncio.wait_for(
-                s.get(
-                    url,
-                    timeout=10,
-                    headers={
-                        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
-                    }
-                ),
-                timeout=12
-            )
-            if resp.status_code == 200:
-                html = resp.text
-                # If we're redirected or get login indicators, the session is not valid
-                if 'id="login-form"' in html or 'phone_number_or_email' in html or 'type="password"' in html:
-                    return None
-                
-                soup = BeautifulSoup(html, "html.parser")
-                username_el = soup.select_one(".username, .user-name, #ma a")
-                if username_el:
-                    txt = username_el.get_text(strip=True)
-                    if txt and len(txt) < 40 and not any(x in txt.lower() for x in ["my profile", "իմ էջը", "мой профиль", "my page", "login", "մուտք", "вход"]):
-                        return txt
-                
-                my_link = soup.find("a", href=lambda h: h and ("/my" in h or "/my/" in h))
-                if my_link:
-                    txt = my_link.get_text(strip=True)
-                    if txt and len(txt) < 40 and not any(x in txt.lower() for x in ["my profile", "իմ էջը", "мой профиль", "my page", "login", "մուտք", "вход"]):
-                        return txt
-                        
-                return "List.am Օգտատեր"
-    except Exception as e:
-        logger.warning("[Scraper] get_account_info failed: %s", e)
-    return None
-
+    return timestamp_str
